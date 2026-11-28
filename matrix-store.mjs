@@ -9,7 +9,7 @@ export class SqliteMatrixStore {
   this.db=new DatabaseSync(filename);
   this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value BLOB NOT NULL)');
   this.read=this.db.prepare('SELECT value FROM kv WHERE key=?');
-  this.write=this.db.prepare('INSERT INTO kv(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+  this.write=this.db.prepare('INSERT INTO kv(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE kv.value IS NOT excluded.value');
  }
  async get(key){const r=this.read.get(key);return r?new Uint8Array(r.value):null}
  async set(key,value){this.write.run(key,Buffer.from(value))}

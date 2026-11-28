@@ -24,6 +24,21 @@ test('mutations prevent an old in-flight response from overwriting the invalidat
   assert.equal(c.peek('messages:one').value.items[0].id,'original');assert.equal(c.peek('messages:one').updated,0);
  }finally{c.close()}
 });
+test('cache hits leave the saved timestamp and database unchanged',async()=>{
+ let now=1000;
+ const cache=new ReadCache(':memory:',{now:()=>now});
+ try{
+  cache.put('key',{items:[]});
+  const changes=()=>cache.db.prepare('SELECT total_changes() AS count').get().count;
+  const before=changes();
+  now=2000;
+  assert.equal(cache.peek('key').updated,1000);
+  const result=await cache.get('key',()=>assert.fail('fresh cache hit ran the loader'));
+  assert.deepEqual(result.items,[]);
+  assert.equal(cache.entries()[0].touched,1000);
+  assert.equal(changes(),before);
+ }finally{cache.close()}
+});
 test('account namespaces, media, indefinite retention, and seeded first reads are separate',async()=>{
  const c=new ReadCache(':memory:',{namespace:'owner-a',readBytes:200,mediaBytes:5000});try{
   c.put('media:one',{data:'file'},{kind:'media'});c.put('messages:a',{text:'x'.repeat(100)});c.put('messages:b',{text:'y'.repeat(100)});

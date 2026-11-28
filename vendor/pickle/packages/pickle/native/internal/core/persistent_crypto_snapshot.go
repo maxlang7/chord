@@ -1,7 +1,9 @@
 package core
 
 import (
+	"cmp"
 	"encoding/hex"
+	"slices"
 
 	"maunium.net/go/mautrix/id"
 )
@@ -86,6 +88,9 @@ func (store *persistentCryptoStore) snapshot() (persistedCryptoSnapshot, error) 
 				State:    state,
 			})
 		}
+		slices.SortFunc(users, func(a, b persistedOutboundUserState) int {
+			return cmp.Or(cmp.Compare(a.UserID, b.UserID), cmp.Compare(a.DeviceID, b.DeviceID))
+		})
 		snapshot.OutGroupSessions[roomID] = persistedOutboundGroupSession{
 			Pickle:          pickled,
 			ExpirationMixin: session.ExpirationMixin,
@@ -116,5 +121,14 @@ func (store *persistentCryptoStore) snapshot() (persistedCryptoSnapshot, error) 
 		})
 	}
 	store.auxLock.Unlock()
+
+	// JSON sorts map keys. Sort the arrays built from maps by their original keys.
+	slices.Sort(snapshot.OutdatedUsers)
+	slices.SortFunc(snapshot.MessageIndices, func(a, b persistedMessageIndex) int {
+		return cmp.Or(cmp.Compare(a.SenderKey, b.SenderKey), cmp.Compare(a.SessionID, b.SessionID), cmp.Compare(a.Index, b.Index))
+	})
+	slices.SortFunc(snapshot.OlmHashes, func(a, b persistedOlmHash) int {
+		return cmp.Compare(a.Hash, b.Hash)
+	})
 	return snapshot, nil
 }

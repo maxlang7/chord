@@ -16,7 +16,7 @@ export class ReadCache {
  peek(key){
   const row=this.db.prepare('SELECT value,updated,codec FROM cache WHERE namespace=? AND key=?').get(this.namespace,key);
   if(!row){const value=this.archive?.object(key);return value===undefined?null:{value,updated:0}}
-  this.db.prepare('UPDATE cache SET touched=? WHERE namespace=? AND key=?').run(this.now(),this.namespace,key);return {value:unpackJSON(row.value,row.codec),updated:row.updated};
+  return {value:unpackJSON(row.value,row.codec),updated:row.updated};
  }
  entries(prefix=''){
   return this.db.prepare('SELECT key,value,updated,touched,kind,codec,event_at FROM cache WHERE namespace=? AND substr(key,1,?)=? ORDER BY updated').all(this.namespace,prefix.length,prefix).map(row=>({...row,value:unpackJSON(row.value,row.codec)}));
