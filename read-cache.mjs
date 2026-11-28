@@ -24,11 +24,18 @@ export class ReadCache {
  put(key,value,{kind='read',updated=this.now(),context={}}={}){
   const json=JSON.stringify(value);if(json===undefined)return;
   const eventAt=this.archive?.capture(key,value,{kind,context,historical:updated===0})??this.now();
-  const bytes=Buffer.byteLength(json);if(bytes>32*1024*1024)return;
-  const old=this.db.prepare('SELECT value,codec FROM cache WHERE namespace=? AND key=?').get(this.namespace,key);
-  // Do not expand a compressed old object simply because it was opened again.
-  if(old?.codec==='br11'&&JSON.stringify(unpackJSON(old.value,old.codec))===json){this.db.prepare('UPDATE cache SET updated=?,touched=? WHERE namespace=? AND key=?').run(updated,this.now(),this.namespace,key);return}
-  this.db.prepare("INSERT OR REPLACE INTO cache(namespace,key,value,updated,touched,kind,bytes,codec,event_at) VALUES (?,?,?,?,?,?,?,'plain',?)").run(this.namespace,key,Buffer.from(json),updated,this.now(),kind,bytes,eventAt);
+  const payload=Buffer.from(json);
+  if(payload.length>32*1024*1024)return;
+  const old=this.db.prepare('SELECT value,codec,event_at,kind FROM cache WHERE namespace=? AND key=?').get(this.namespace,key);
+  // Keep the existing payload when a refresh returns the same data.
+  const identical=old?.codec==='plain'
+   ? (typeof old.value==='string'?old.value===json:payload.equals(old.value))
+   : old?.codec==='br11'&&JSON.stringify(unpackJSON(old.value,old.codec))===json;
+  if(identical){
+   this.db.prepare('UPDATE cache SET updated=?,touched=?,event_at=?,kind=? WHERE namespace=? AND key=?').run(updated,this.now(),old.codec==='br11'?old.event_at:eventAt,old.codec==='br11'?old.kind:kind,this.namespace,key);
+   return;
+  }
+  this.db.prepare("INSERT OR REPLACE INTO cache(namespace,key,value,updated,touched,kind,bytes,codec,event_at) VALUES (?,?,?,?,?,?,?,'plain',?)").run(this.namespace,key,payload,updated,this.now(),kind,payload.length,eventAt);
  }
  compact({limit=20}={}){
   const rows=this.db.prepare("SELECT key,value FROM cache WHERE namespace=? AND codec='plain' AND event_at<? LIMIT ?").all(this.namespace,this.now()-RETENTION_DAYS*DAY,limit);

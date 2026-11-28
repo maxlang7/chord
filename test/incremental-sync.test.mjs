@@ -72,3 +72,25 @@ test('a homeserver error keeps the sync token',async()=>{
  await assert.rejects(()=>p.refreshRoomsNow(),/down/);
  assert.equal(p.syncToken,'keep');
 });
+
+test('idle syncs and unchanged message pages do not rewrite history',async()=>{
+ const roomId='!quiet',eventId='$message';
+ const message={eventId,roomId,text:'hello',timestamp:5000};
+ const client={messages:{list:async()=>({messages:[message]})}};
+ const p=new MatrixProvider(client,{userId:'@me'},{save:false});
+ p.chats.set(roomId,{id:roomId});
+ p.syncToken='before';
+ p.raw=async()=>({next_batch:'after'});
+ let saves=0;
+ p.scheduleSave=()=>saves++;
+ await p.refreshRoomsNow();
+ assert.equal(p.syncToken,'after');
+ p.onEvent({kind:'presence'});
+ await p.fetchMessages(roomId,null,null,null,true);
+ assert.equal(saves,1);
+ await p.fetchMessages(roomId,null,null,null,true);
+ assert.equal(saves,1);
+ message.text='edited';
+ await p.fetchMessages(roomId,null,null,null,true);
+ assert.equal(saves,2);
+});

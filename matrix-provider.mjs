@@ -1,5 +1,6 @@
 import {mkdir} from 'node:fs/promises';
 import path from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
 import {randomBytes} from 'node:crypto';
 import {openMatrixStore} from './matrix-store.mjs';
 import {ArchiveStore,accountNamespace,digest,DAY,RETENTION_DAYS} from './archive-store.mjs';
@@ -8,6 +9,7 @@ import {readHistory,writeHistory} from './history-file.mjs';
 const enc=encodeURIComponent;
 // Room state (names, bridge info, membership) re-sent by a bridge is not conversation activity.
 const ACTIVITY_VERSION=4;
+const SNAPSHOT_INTERVAL_MS=15000;
 const MESSAGE_TYPES=['m.room.message','m.room.encrypted','m.sticker'];
 const isMessageEvent=e=>!!e&&e.state_key===undefined&&(!e.type||MESSAGE_TYPES.includes(e.type));
 const networkFor=id=>/discord/i.test(id)?'Discord':/slack/i.test(id)?'Slack':/whatsapp/i.test(id)?'WhatsApp':/blueferry/i.test(id)?'Messages':'Matrix';
@@ -176,10 +178,18 @@ export class MatrixProvider{
    this.chats.set(roomId,{...old,id:roomId,accountID,network:network||networkFor(accountID||'matrix'),title,description,type,participants,lastActivity,rawHighlightCount:rawHighlights,readHighlightBaseline,highlightCount:locallyRead?0:Math.max(0,rawHighlights-readHighlightBaseline),unreadCount:locallyRead?0:notificationCount,isMarkedUnread:old.localMarkedUnread?true:locallyRead?false:marked??old.isMarkedUnread??false,isArchived:prefs.archived??old.isArchived??false,isMuted:old.isMuted||false,isReadOnly:false,capabilities:{reply:2,reaction:2,edit:2,archive:true,markAsUnread:true},preview});
   }
   if(snapshot.next_batch)this.syncToken=snapshot.next_batch;
-  this.scheduleSave();
+  if(full||directEvent||Object.keys(snapshot.rooms?.join||{}).length) this.scheduleSave();
   this.lastRoomRefresh=Date.now();
  }
- scheduleSave(){if(!this.persist)return;clearTimeout(this.flushTimer);this.flushTimer=setTimeout(()=>{this.save().catch(e=>this.error=e.message)},300)}
+ scheduleSave(){
+  if(!this.persist||this.flushTimer)return;
+  // Batch recovery snapshots. Live messages are retained separately as they arrive.
+  this.flushTimer=setTimeout(()=>{
+   this.flushTimer=null;
+   this.save().catch(e=>this.error=e.message);
+  },SNAPSHOT_INTERVAL_MS);
+  this.flushTimer.unref();
+ }
  async save(){
   if(!this.persist)return;
   this.coldSaved??=new Map();
@@ -214,7 +224,13 @@ export class MatrixProvider{
    const key=event.roomId+'|'+event.relatesTo;this.relationVersions.set(key,(this.relationVersions.get(key)||0)+1);const current=this.reactions.get(key)||this.archive?.message('matrix:'+event.roomId,event.relatesTo)?.reactions||[];const filtered=current.filter(r=>r.id!==event.eventId);if(event.added){const record=reactionRecord(event);if(record)filtered.push(record)}this.reactions.set(key,filtered);
   }else if(event.kind==='event'&&event.type==='m.room.redaction'){
    const redacts=event.raw?.redacts||event.content?.redacts;for(const [key,items] of this.reactions)this.reactions.set(key,items.filter(r=>r.id!==redacts));const m=this.timelines.get(event.roomId)?.find(m=>m.id===redacts)||this.archive?.message('matrix:'+event.roomId,redacts);if(m){m.isDeleted=true;m.text='[Message deleted]';m.attachments=[];m.reactions=[];this.retain(event.roomId,[m])}
-  }else if(event.class==='state'&&room){if(event.type==='m.room.name')room.title=event.content?.name||room.title;if(event.type==='m.room.topic')room.description=event.content?.topic;}
+  }else if(event.class==='state'&&room&&event.type==='m.room.name'){
+   if(!event.content?.name||room.title===event.content.name)return;
+   room.title=event.content.name;
+  }else if(event.class==='state'&&room&&event.type==='m.room.topic'){
+   if(room.description===event.content?.topic)return;
+   room.description=event.content?.topic;
+  }else return;
   if(event.kind==='message')this.retain(event.roomId,[this.timelines.get(event.roomId).find(m=>m.id===event.eventId)]);
   else if(event.kind==='reaction'){const m=this.timelines.get(event.roomId)?.find(m=>m.id===event.relatesTo)||this.archive?.message('matrix:'+event.roomId,event.relatesTo);if(m)this.retain(event.roomId,[m])}
   this.scheduleSave();
@@ -233,6 +249,7 @@ export class MatrixProvider{
  }
  async refreshReactions(roomId,items,fresh=false){
   const due=items.filter(m=>fresh||Date.now()-(this.relationCache.get(roomId+'|'+m.id)||0)>300000);
+  const changed=[];
   for(let offset=0;offset<due.length;offset+=6)await Promise.all(due.slice(offset,offset+6).map(async m=>{
    const key=roomId+'|'+m.id;
    if(this.relationRefresh.has(key))return this.relationRefresh.get(key);
@@ -252,12 +269,15 @@ export class MatrixProvider{
       if(from)tokens.add(from);
      }while(from);
      if(version!==(this.relationVersions.get(key)||0))return;
-     this.reactions.set(key,[...records.values()]);this.relationCache.set(key,Date.now());
+     const next=[...records.values()];
+     if(!isDeepStrictEqual(this.reactions.get(key)||[],next))changed.push(m);
+     if(next.length||this.reactions.has(key)||m.reactions?.length)this.reactions.set(key,next);
+     this.relationCache.set(key,Date.now());
     }catch{}
    })().finally(()=>this.relationRefresh.delete(key));
    this.relationRefresh.set(key,work);return work;
   }));
-  if(due.length){this.retain(roomId,items);this.scheduleSave()}
+  if(changed.length){this.retain(roomId,changed);this.scheduleSave()}
  }
  async listMessages(roomId,cursor,direction,threadRoot,fresh=false){
   const key=JSON.stringify([roomId,cursor||'',direction||'',threadRoot||'',fresh]);
@@ -282,10 +302,14 @@ export class MatrixProvider{
    await this.refreshReactions(roomId,items,true);
    for(const item of items)item.reactions=this.reactions.get(roomId+'|'+item.id)||item.reactions;
   }else this.refreshReactions(roomId,items).catch(e=>{this.error=e.message});
-  const prior=this.timelines.get(roomId)||[];
-  this.timelines.set(roomId,[...new Map([...prior,...items].map(m=>[m.id,m])).values()].sort((a,b)=>new Date(a.timestamp)-new Date(b.timestamp)));
+  const prior=new Map((this.timelines.get(roomId)||[]).map(m=>[m.id,m]));
+  const changed=items.filter(m=>!isDeepStrictEqual(m,prior.get(m.id)));
+  if(changed.length){
+   for(const message of changed)prior.set(message.id,message);
+   this.timelines.set(roomId,[...prior.values()].sort((a,b)=>Date.parse(a.timestamp)-Date.parse(b.timestamp)));
+   this.scheduleSave();
+  }
   this.retain(roomId,items);
-  this.scheduleSave();
   return {items,hasMore:!!result.nextCursor,oldestCursor:result.nextCursor||null,newestCursor:null};
  }
 

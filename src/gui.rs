@@ -70,6 +70,7 @@ impl Gui {
 
     fn with_settings_path(mut app: App, ctx: &egui::Context, settings_path: PathBuf) -> Self {
         app.native_ui = true;
+        app.set_repaint_context(ctx);
         let settings: Value = std::fs::read(&settings_path)
             .ok()
             .and_then(|s| serde_json::from_slice(&s).ok())
@@ -4033,7 +4034,9 @@ impl eframe::App for Gui {
                 ctx.request_repaint();
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
+        if let Some(delay) = self.app.next_refresh_in() {
+            ctx.request_repaint_after(delay);
+        }
     }
 }
 #[derive(Clone)]
