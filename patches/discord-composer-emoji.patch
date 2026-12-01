@@ -14,7 +14,7 @@
  		}
 +		if session, _ := ctx.ReturnData[chordFormatterSessionKey].(*discordgo.Session); session != nil && !ctx.TagStack.Has("a") {
 +			portal := ctx.ReturnData[formatterContextPortalKey].(*Portal)
-+			return portal.formatDiscordShortcodes(s, session)
++			return portal.formatDiscordComposerText(s, session)
 +		}
  		return escapeDiscordMarkdown(s)
  	},
@@ -28,7 +28,7 @@
  	allowedMentions := &discordgo.MessageAllowedMentions{
  		Parse:       []discordgo.AllowedMentionType{},
  		Users:       []string{},
-@@ -249,12 +254,50 @@
+@@ -249,12 +254,79 @@
  		ctx := format.NewContext()
  		ctx.ReturnData[formatterContextInputAllowedLinkPreviewsKey] = allowedLinkPreviews
  		ctx.ReturnData[formatterContextPortalKey] = portal
@@ -42,14 +42,14 @@
 -		return variationselector.FullyQualify(escapeDiscordMarkdown(content.Body)), allowedMentions
 -	}
 -}
-+		return variationselector.FullyQualify(portal.formatDiscordShortcodes(content.Body, session)), allowedMentions
++		return variationselector.FullyQualify(portal.formatDiscordComposerText(content.Body, session)), allowedMentions
 +	}
 +}
 +
-+var chordEmojiShortcode = regexp.MustCompile(`:[A-Za-z0-9_~]+:`)
++var chordComposerToken = regexp.MustCompile(":[A-Za-z0-9_~]+:|@[\\pL\\pN_~-]+|`[^`]*`")
 +
-+func (portal *Portal) formatDiscordShortcodes(text string, session *discordgo.Session) string {
-+	matches := chordEmojiShortcode.FindAllStringIndex(text, -1)
++func (portal *Portal) formatDiscordComposerText(text string, session *discordgo.Session) string {
++	matches := chordComposerToken.FindAllStringIndex(text, -1)
 +	if session == nil || portal.GuildID == "" || len(matches) == 0 {
 +		return escapeDiscordMarkdown(text)
 +	}
@@ -64,6 +64,22 @@
 +			emojis[strings.ToLower(emoji.Name)] = emoji.MessageFormat()
 +		}
 +	}
++	roles := make(map[string]string, len(guild.Roles))
++	for _, role := range guild.Roles {
++		if role == nil || role.ID == "" || role.ID == guild.ID {
++			continue
++		}
++		name := strings.ToLower(role.Name)
++		if name == "everyone" || name == "here" {
++			continue
++		}
++		// Duplicate names require an ID to identify the intended role.
++		if _, exists := roles[name]; exists {
++			roles[name] = ""
++		} else {
++			roles[name] = role.ID
++		}
++	}
 +	session.State.RUnlock()
 +
 +	var output strings.Builder
@@ -73,9 +89,22 @@
 +		if start > 0 && !strings.ContainsRune(" \t\n([{", rune(text[start-1])) {
 +			continue
 +		}
-+		if emoji, ok := emojis[strings.ToLower(text[start+1:end-1])]; ok {
++		token := text[start:end]
++		var replacement string
++		switch token[0] {
++		case ':':
++			replacement = emojis[strings.ToLower(token[1:len(token)-1])]
++		case '@':
++			if end < len(text) && !strings.ContainsRune(" \t\r\n.,!?;:)]}", rune(text[end])) {
++				continue
++			}
++			if roleID := roles[strings.ToLower(token[1:])]; roleID != "" {
++				replacement = "<@&" + roleID + ">"
++			}
++		}
++		if replacement != "" {
 +			output.WriteString(escapeDiscordMarkdown(text[offset:start]))
-+			output.WriteString(emoji)
++			output.WriteString(replacement)
 +			offset = end
 +		}
 +	}
