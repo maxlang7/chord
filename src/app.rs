@@ -342,6 +342,7 @@ pub struct App {
     pub search: String,
     pub reply: Option<Message>,
     pub pending_attachment: Option<Value>,
+    pub(crate) uploading_attachment: bool,
     pub edit_message: Option<String>,
     pub reaction: usize,
     pub notice: String,
@@ -462,6 +463,7 @@ impl App {
             search: String::new(),
             reply: None,
             pending_attachment: None,
+            uploading_attachment: false,
             edit_message: None,
             reaction: 0,
             notice: "Connecting to your local accounts…".into(),
@@ -1906,6 +1908,7 @@ impl App {
                     self.pump_reactions();
                 }
                 Response::Uploaded(id, r) => {
+                    self.uploading_attachment = false;
                     if self.active.as_ref().is_none_or(|c| c.id != id) {
                         match r {
                             Ok(v) => {
@@ -2663,26 +2666,42 @@ impl App {
         }
     }
     pub fn upload(&mut self, path: std::path::PathBuf) {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("attachment")
+            .to_owned();
+        self.upload_attachment(name, async move { Ok(tokio::fs::read(path).await?) });
+    }
+
+    pub(crate) fn upload_attachment(
+        &mut self,
+        name: String,
+        load: impl std::future::Future<Output = anyhow::Result<Vec<u8>>> + Send + 'static,
+    ) {
+        if self.uploading_attachment {
+            return;
+        }
         self.mode = Mode::Compose;
         let Some(chat) = self.active.as_ref().map(|c| c.id.clone()) else {
             return;
         };
         if let Some(api) = self.api.clone() {
+            self.uploading_attachment = true;
             let tx = self.tx.clone();
             tokio::spawn(async move {
                 let r = async {
-                    let bytes = tokio::fs::read(&path).await?;
-                    if bytes.len() > 20 * 1024 * 1024 {
+                    let bytes = load.await?;
+                    if bytes.len() > crate::images::MAX_BYTES {
                         anyhow::bail!("Attachments must be 20 MB or smaller")
                     }
                     let content = base64_encode(&bytes);
-                    let name = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("attachment");
+                    let mime_type = image::guess_format(&bytes)
+                        .map(|format| format.to_mime_type())
+                        .unwrap_or("application/octet-stream");
                     api.post(
                         "/api/v1/assets/upload/base64",
-                        json!({"content":content,"fileName":name,"mimeType": image::guess_format(&bytes).map(|f| f.to_mime_type()).unwrap_or("application/octet-stream")}),
+                        json!({"content":content,"fileName":name,"mimeType":mime_type}),
                     )
                     .await
                 }

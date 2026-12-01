@@ -41,6 +41,7 @@ pub struct Gui {
     gallery: Vec<Target>,
     gallery_index: usize,
     file_busy: bool,
+    image_clipboard: Option<arboard::Clipboard>,
     profile_name: String,
     profile_id: String,
     settings_path: PathBuf,
@@ -96,6 +97,7 @@ impl Gui {
             gallery: vec![],
             gallery_index: 0,
             file_busy: false,
+            image_clipboard: None,
             profile_name: String::new(),
             profile_id: String::new(),
             settings_path,
@@ -3153,12 +3155,33 @@ impl Gui {
                     if chat.kind == "chat"
                         && ui
                             .add_enabled(
-                                !self.file_busy,
+                                enabled && !self.app.uploading_attachment,
                                 egui::Button::new("＋ Attach").frame(false),
                             )
                             .clicked()
                     {
                         self.pick_file(ui.ctx());
+                    }
+                    let paste_image = enabled
+                        && !self.app.uploading_attachment
+                        && chat.kind == "chat"
+                        && self.app.edit_message.is_none()
+                        && self.app.mode != Mode::Confirm
+                        && self.app.pending_attachment.is_none();
+                    if chat.kind == "chat"
+                        && ui
+                            .add_enabled(paste_image, egui::Button::new("Paste image").frame(false))
+                            .on_hover_text("Paste an image from the clipboard (Alt + V)")
+                            .clicked()
+                    {
+                        self.paste_image();
+                    } else if paste_image
+                        && response.has_focus()
+                        && ui.input_mut(|input| {
+                            input.consume_key(egui::Modifiers::ALT, egui::Key::V)
+                        })
+                    {
+                        self.paste_image();
                     }
                     ui.label(
                         RichText::new("Shift + Enter for a new line")
@@ -3167,6 +3190,7 @@ impl Gui {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let can_send = enabled
+                            && !self.app.uploading_attachment
                             && (!self.app.editor.text.trim().is_empty()
                                 || self.app.pending_attachment.is_some())
                             && self.app.mode != Mode::Confirm;
@@ -3200,6 +3224,50 @@ impl Gui {
                 }
             });
     }
+    fn paste_image(&mut self) {
+        self.app.notice = "Reading image from clipboard…".into();
+        self.app.upload_attachment("clipboard.png".into(), async {
+            tokio::task::spawn_blocking(|| {
+                use image::ImageEncoder;
+                let mut clipboard = arboard::Clipboard::new()?;
+                let data = clipboard
+                    .get_image()
+                    .map_err(|error| anyhow::anyhow!("Could not paste image: {error}"))?;
+                anyhow::ensure!(
+                    data.width.saturating_mul(data.height) <= 64_000_000,
+                    "Image exceeds 64 megapixels"
+                );
+                let mut png = Vec::new();
+                image::codecs::png::PngEncoder::new(&mut png).write_image(
+                    &data.bytes,
+                    data.width.try_into()?,
+                    data.height.try_into()?,
+                    image::ExtendedColorType::Rgba8,
+                )?;
+                Ok(png)
+            })
+            .await?
+        });
+    }
+
+    fn copy_image(&mut self, target: &Target) -> anyhow::Result<()> {
+        let Some(Entry::Ready { data, .. }) = self.media.cache.get(&target.key()) else {
+            anyhow::bail!("Image is still loading");
+        };
+        let pixels = image::load_from_memory(&data.bytes)?.into_rgba8();
+        if self.image_clipboard.is_none() {
+            self.image_clipboard = Some(arboard::Clipboard::new()?);
+        }
+        if let Some(clipboard) = &mut self.image_clipboard {
+            clipboard.set_image(arboard::ImageData {
+                width: pixels.width() as usize,
+                height: pixels.height() as usize,
+                bytes: std::borrow::Cow::Owned(pixels.into_raw()),
+            })?;
+        }
+        Ok(())
+    }
+
     fn pick_file(&mut self, ctx: &egui::Context) {
         self.file_busy = true;
         let tx = self.media.tx.clone();
@@ -3819,6 +3887,12 @@ impl Gui {
                             .clicked()
                         {
                             self.media.save_original(&target, ctx);
+                        }
+                        if ui.button("Copy image").clicked() {
+                            self.app.notice = match self.copy_image(&target) {
+                                Ok(()) => "Image copied to clipboard".into(),
+                                Err(error) => format!("Could not copy image: {error}"),
+                            };
                         }
                     });
                 });

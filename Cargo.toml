@@ -7,6 +7,7 @@ description = "A lightweight native Rust chat and email client"
 
 [dependencies]
 anyhow = "1"
+arboard = { version = "3.7", features = ["wayland-data-control"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
