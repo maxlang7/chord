@@ -2990,6 +2990,7 @@ impl Gui {
                 )));
             edit.state.clone().store(ui.ctx(), edit.response.id);
             edit.response.request_focus();
+            ui.ctx().request_repaint();
             self.app.mode = Mode::Compose;
             store(ComposerCompletionMenu::default());
         } else {
@@ -3073,18 +3074,35 @@ impl Gui {
             .inner_margin(12)
             .show(ui, |ui| {
                 let before = self.app.editor.text.clone();
+                let mentions: Vec<_> = self
+                    .app
+                    .editor
+                    .resolved_mentions()
+                    .map(|(range, _)| range)
+                    .collect();
                 let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
                     let mut job = egui::text::LayoutJob::default();
                     job.wrap.max_width = width;
-                    emoji::append(
-                        &mut job,
-                        text.as_str(),
-                        egui::TextFormat {
-                            font_id: egui::TextStyle::Body.resolve(ui.style()),
-                            color: ui.visuals().text_color(),
-                            ..Default::default()
-                        },
-                    );
+                    let format = egui::TextFormat {
+                        font_id: egui::TextStyle::Body.resolve(ui.style()),
+                        color: ui.visuals().text_color(),
+                        ..Default::default()
+                    };
+                    let text = text.as_str();
+                    let mut offset = 0;
+                    if text == before && !mentions.is_empty() {
+                        let mention_format = egui::TextFormat {
+                            color: p.blue,
+                            background: p.raised,
+                            ..format.clone()
+                        };
+                        for range in &mentions {
+                            emoji::append(&mut job, &text[offset..range.start], format.clone());
+                            emoji::append(&mut job, &text[range.clone()], mention_format.clone());
+                            offset = range.end;
+                        }
+                    }
+                    emoji::append(&mut job, &text[offset..], format);
                     ui.fonts_mut(|fonts| fonts.layout_job(job))
                 };
                 let id = composer_id(chat);
@@ -3140,6 +3158,9 @@ impl Gui {
                     .inner;
                 emoji::paint_clipped(ui, &edit.galley, edit.galley_pos, edit.text_clip_rect);
                 self.app.editor.reconcile_mentions(&before);
+                if before != self.app.editor.text && !mentions.is_empty() {
+                    ui.ctx().request_repaint();
+                }
                 if enabled && matches!(chat.kind.as_str(), "chat" | "phone" | "email") {
                     self.complete_composer(ui, chat, &mut edit, menu, action, p);
                 }

@@ -112,31 +112,34 @@ impl Editor {
         self.text.replace_range(range, replacement);
     }
 
+    pub(crate) fn resolved_mentions(
+        &self,
+    ) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+        self.mentions.iter().filter_map(|mention| {
+            let range = &mention.range;
+            let label = self.text.get(range.clone())?;
+            let joined_to_word = self.text[range.end..]
+                .starts_with(|c: char| c.is_alphanumeric() || c == '_');
+            (label.starts_with('@') && !joined_to_word)
+                .then(|| (range.clone(), mention.user_id.as_str()))
+        })
+    }
+
     fn mention_payload(&self) -> Option<(String, BTreeSet<&str>)> {
         let mut users = BTreeSet::new();
         let mut html = String::new();
         let mut cursor = 0;
-        for mention in &self.mentions {
-            let range = &mention.range;
-            let Some(label) = self
-                .text
-                .get(range.clone())
-                .filter(|label| label.starts_with('@'))
-            else {
-                continue;
-            };
-            if range.start < cursor
-                || self.text[range.end..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
-            {
+        for (range, user_id) in self.resolved_mentions() {
+            if range.start < cursor {
                 continue;
             }
             append_html(&mut html, &self.text[cursor..range.start]);
             html.push_str("<a href=\"https://matrix.to/#/");
-            html.push_str(&urlencoding::encode(&mention.user_id));
+            html.push_str(&urlencoding::encode(user_id));
             html.push_str("\">");
-            append_html(&mut html, label);
+            append_html(&mut html, &self.text[range.clone()]);
             html.push_str("</a>");
-            users.insert(mention.user_id.as_str());
+            users.insert(user_id);
             cursor = range.end;
         }
         append_html(&mut html, &self.text[cursor..]);
