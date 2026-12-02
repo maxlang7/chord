@@ -108,7 +108,7 @@ async function connections(force=false){
 }
 const discordEmojiMaxAge=5*60*1000;
 function discordEmojiCatalog(roomID,serverID){
- return readCache.get('discord-emoji-catalog:'+(serverID||roomID),()=>discordRoomEmoji(config,roomID),{maxAge:discordEmojiMaxAge});
+ return readCache.get('discord-room-catalog:'+(serverID||roomID),()=>discordRoomEmoji(config,roomID),{maxAge:discordEmojiMaxAge});
 }
 let lastDiscordEmojiWarm=0;
 async function warmDiscordEmojiCatalogs(){

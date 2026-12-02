@@ -11,7 +11,7 @@ use crate::{
     model::{Conversation, Message, day_label, one_line, source_label, time_label},
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
-use media::{DiscordEmoji, Entry, Event, Media, MentionMember, Request, RoomEmoji};
+use media::{DiscordCatalog, DiscordEmoji, Entry, Event, Media, MentionMember, Request, RoomEmoji};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -52,6 +52,7 @@ pub struct Gui {
     message_search: bool,
     reaction_target: Option<ReactionPicker>,
     discord_emoji: BTreeMap<String, Option<Result<Vec<DiscordEmoji>, String>>>,
+    discord_roles: BTreeMap<String, Vec<String>>,
     discord_emoji_requested: BTreeMap<String, std::time::Instant>,
     room_custom_emoji: BTreeMap<String, Vec<RoomEmoji>>,
     emoji_usage: BTreeMap<String, BTreeSet<String>>,
@@ -108,6 +109,7 @@ impl Gui {
             message_search: false,
             reaction_target: None,
             discord_emoji: BTreeMap::new(),
+            discord_roles: BTreeMap::new(),
             discord_emoji_requested: BTreeMap::new(),
             room_custom_emoji: BTreeMap::new(),
             emoji_usage: serde_json::from_value(settings["reactionUsage"].clone())
@@ -2148,7 +2150,7 @@ impl Gui {
         tokio::spawn(async move {
             let result = async {
                 let page = api.get(&path).await?;
-                anyhow::Ok(serde_json::from_value(page["items"].clone())?)
+                anyhow::Ok(serde_json::from_value::<DiscordCatalog>(page)?)
             }
             .await
             .map_err(|err| err.to_string());
@@ -2702,6 +2704,23 @@ impl Gui {
                 },
             });
         }
+        if chat.source == "discord"
+            && let Some(roles) = chat.server_id.as_ref().and_then(|id| self.discord_roles.get(id))
+        {
+            for role in roles {
+                let normalized = role.to_lowercase();
+                if normalized.contains(query) {
+                    suggestions.push(ComposerSuggestion {
+                        name: role.clone(),
+                        insert: format!("@{role}"),
+                        image: None,
+                        user_id: None,
+                        uses: 0,
+                        keywords: normalized,
+                    });
+                }
+            }
+        }
         suggestions.sort_by(|a, b| {
             (!a.keywords.starts_with(query), &a.keywords, &a.name).cmp(&(
                 !b.keywords.starts_with(query),
@@ -2766,6 +2785,7 @@ impl Gui {
         }
 
         let suggestions = if is_mention {
+            self.load_discord_emoji(chat, ui.ctx());
             self.load_composer_room(chat, ui.ctx());
             self.mention_suggestions(chat, &query)
         } else {
@@ -2940,7 +2960,7 @@ impl Gui {
                     } else if let Some(image) = emoji::icon(ui, &item.insert, 19.) {
                         image.paint_at(ui, icon);
                     }
-                    let label = if item.user_id.is_some() {
+                    let label = if is_mention {
                         ui.painter().text(
                             icon.center(),
                             egui::Align2::CENTER_CENTER,
@@ -2948,7 +2968,11 @@ impl Gui {
                             egui::FontId::proportional(14.),
                             p.blue,
                         );
-                        format!("@{}", item.name)
+                        if item.user_id.is_some() {
+                            format!("@{}", item.name)
+                        } else {
+                            format!("@{} · Role", item.name)
+                        }
                     } else {
                         format!(":{}:", item.name)
                     };
@@ -4017,7 +4041,13 @@ impl eframe::App for Gui {
                     }
                 }
                 Event::DiscordEmojis(guild_id, result) => {
-                    self.discord_emoji.insert(guild_id, Some(result));
+                    self.discord_emoji.insert(
+                        guild_id.clone(),
+                        Some(result.map(|catalog| {
+                            self.discord_roles.insert(guild_id, catalog.roles);
+                            catalog.items
+                        })),
+                    );
                 }
                 Event::DiscordReaction(chat_id, message_id, result) => match result {
                     Ok(key) => self.app.queue_reaction(&chat_id, &message_id, &key, true),
@@ -5678,6 +5708,7 @@ mod tests {
             (":archived", egui::Key::Tab, ":archived: "),
             ("@vict", egui::Key::Tab, "@Victoria "),
             ("@vicky", egui::Key::Tab, "@Victoria "),
+            ("@push", egui::Key::Tab, "@Pusher "),
         ] {
             let ctx = egui::Context::default();
             let mut gui = Gui::new(App::new(None, true), &ctx);
@@ -5705,6 +5736,7 @@ mod tests {
                     thumbnail: false,
                 }],
             );
+            gui.discord_roles.insert("guild".into(), vec!["Pusher".into()]);
             gui.discord_emoji.insert(
                 "guild".into(),
                 Some(Ok(vec![DiscordEmoji {
@@ -5748,7 +5780,7 @@ mod tests {
             assert!(!gui.composer_completion_open);
             if let Some(mention) = expected
                 .strip_suffix(' ')
-                .filter(|text| text.starts_with('@'))
+                .filter(|text| *text == "@Victoria")
             {
                 fn highlighted(shape: &egui::Shape, mention: &str, palette: Palette) -> bool {
                     match shape {

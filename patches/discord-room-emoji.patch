@@ -27,7 +27,7 @@
  	r.HandleFunc("/v1/guilds", p.guildsList).Methods(http.MethodGet)
  	r.HandleFunc("/v1/guilds/{guildID}", p.guildsBridge).Methods(http.MethodPost)
  	r.HandleFunc("/v1/guilds/{guildID}", p.guildsUnbridge).Methods(http.MethodDelete)
-@@ -435,6 +441,191 @@
+@@ -435,6 +441,197 @@
  	}
  }
  
@@ -179,6 +179,12 @@
 +
 +	state.RLock()
 +	emojis := append([]*discordgo.Emoji(nil), guild.Emojis...)
++	roles := make([]string, 0, len(guild.Roles))
++	for _, role := range chordDiscordRoles(guild) {
++		if role != nil {
++			roles = append(roles, role.Name)
++		}
++	}
 +	state.RUnlock()
 +	wanted := query.Get("emoji_id")
 +	items := make([]roomEmojiEntry, 0, len(emojis))
@@ -213,7 +219,7 @@
 +		jsonResponse(w, http.StatusNotFound, Error{Error: "Discord emoji not found", ErrCode: mautrix.MNotFound.ErrCode})
 +		return
 +	}
-+	jsonResponse(w, http.StatusOK, map[string]interface{}{"items": items})
++	jsonResponse(w, http.StatusOK, map[string]interface{}{"items": items, "roles": roles})
 +}
 +
  type guildEntry struct {

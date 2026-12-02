@@ -28,7 +28,7 @@
  	allowedMentions := &discordgo.MessageAllowedMentions{
  		Parse:       []discordgo.AllowedMentionType{},
  		Users:       []string{},
-@@ -249,12 +254,79 @@
+@@ -249,12 +254,87 @@
  		ctx := format.NewContext()
  		ctx.ReturnData[formatterContextInputAllowedLinkPreviewsKey] = allowedLinkPreviews
  		ctx.ReturnData[formatterContextPortalKey] = portal
@@ -64,22 +64,7 @@
 +			emojis[strings.ToLower(emoji.Name)] = emoji.MessageFormat()
 +		}
 +	}
-+	roles := make(map[string]string, len(guild.Roles))
-+	for _, role := range guild.Roles {
-+		if role == nil || role.ID == "" || role.ID == guild.ID {
-+			continue
-+		}
-+		name := strings.ToLower(role.Name)
-+		if name == "everyone" || name == "here" {
-+			continue
-+		}
-+		// Duplicate names require an ID to identify the intended role.
-+		if _, exists := roles[name]; exists {
-+			roles[name] = ""
-+		} else {
-+			roles[name] = role.ID
-+		}
-+	}
++	roles := chordDiscordRoles(guild)
 +	session.State.RUnlock()
 +
 +	var output strings.Builder
@@ -98,8 +83,8 @@
 +			if end < len(text) && !strings.ContainsRune(" \t\r\n.,!?;:)]}", rune(text[end])) {
 +				continue
 +			}
-+			if roleID := roles[strings.ToLower(token[1:])]; roleID != "" {
-+				replacement = "<@&" + roleID + ">"
++			if role := roles[strings.ToLower(token[1:])]; role != nil {
++				replacement = "<@&" + role.ID + ">"
 +			}
 +		}
 +		if replacement != "" {
@@ -110,6 +95,29 @@
 +	}
 +	output.WriteString(escapeDiscordMarkdown(text[offset:]))
 +	return output.String()
++}
++
++var chordRoleName = regexp.MustCompile(`^[\pL\pN_~-]+$`)
++
++// The caller holds the Discord state read lock.
++func chordDiscordRoles(guild *discordgo.Guild) map[string]*discordgo.Role {
++	roles := make(map[string]*discordgo.Role, len(guild.Roles))
++	for _, role := range guild.Roles {
++		if role == nil || role.ID == "" || role.ID == guild.ID {
++			continue
++		}
++		name := strings.ToLower(role.Name)
++		if name == "everyone" || name == "here" || !chordRoleName.MatchString(role.Name) {
++			continue
++		}
++		// Duplicate names require an ID to identify the intended role.
++		if _, exists := roles[name]; exists {
++			roles[name] = nil
++		} else {
++			roles[name] = role
++		}
++	}
++	return roles
 +}
 --- a/portal.go
 +++ b/portal.go
