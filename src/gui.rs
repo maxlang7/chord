@@ -5714,7 +5714,7 @@ mod tests {
                 }])),
             );
             let run = |gui: &mut Gui, events, focus| {
-                let _ = ctx.run(
+                ctx.run(
                     egui::RawInput {
                         events,
                         ..Default::default()
@@ -5728,7 +5728,7 @@ mod tests {
                             gui.composer(ui, &chat, gui.theme.palette(ctx.theme()));
                         });
                     },
-                );
+                )
             };
             run(&mut gui, vec![], true);
             run(&mut gui, vec![egui::Event::Text(query.into())], false);
@@ -5746,6 +5746,39 @@ mod tests {
             );
             assert_eq!(gui.app.editor.text, expected);
             assert!(!gui.composer_completion_open);
+            if let Some(mention) = expected
+                .strip_suffix(' ')
+                .filter(|text| text.starts_with('@'))
+            {
+                fn highlighted(shape: &egui::Shape, mention: &str, palette: Palette) -> bool {
+                    match shape {
+                        egui::Shape::Text(text) => {
+                            let job = &text.galley.job;
+                            job.text.starts_with(mention)
+                                && job
+                                    .sections
+                                    .iter()
+                                    .filter(|section| {
+                                        section.format.color == palette.blue
+                                            && section.format.background == palette.raised
+                                    })
+                                    .map(|section| section.byte_range.len())
+                                    .sum::<usize>()
+                                    == mention.len()
+                        }
+                        egui::Shape::Vec(shapes) => shapes
+                            .iter()
+                            .any(|shape| highlighted(shape, mention, palette)),
+                        _ => false,
+                    }
+                }
+                let palette = gui.theme.palette(ctx.theme());
+                let output = run(&mut gui, vec![], false);
+                assert!(output
+                    .shapes
+                    .iter()
+                    .any(|shape| highlighted(&shape.shape, mention, palette)));
+            }
         }
     }
 
