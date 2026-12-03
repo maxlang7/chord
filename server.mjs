@@ -1,3 +1,4 @@
+import {conversationMatches} from './search.mjs';
 import http from 'node:http';
 import {isStatusConversation} from './status-conversations.mjs';
 import {applyAttention} from './attention.mjs';
@@ -54,7 +55,7 @@ async function seedInbox(url){
  const view=url.searchParams.get('view')||'all',pinned=new Set(url.searchParams.getAll('pin'));
  const marked=view==='focus'?new Set(conversationIDsWithPriority('important')):null;
  const hiddenServers=hiddenDiscordServers(url);
- const candidates=[...known.values()].filter(c=>(c.source!=='discord'||!hiddenServers.has(directory.catalog.rooms.get(c.remoteId)?.serverID))&&(view!=='inbox'||directory.book.preference(c.id).priority!=='unimportant')&&(!marked||marked.has(c.id))&&!isStatusConversation(c,config.matrixAccount?.userId)&&(config.emailEnabled!==false||c.kind!=='email')&&!c.isArchived&&(source==='all'||c.source===source)&&(!query||c.title?.toLowerCase().includes(query)));
+ const candidates=[...known.values()].filter(c=>(c.source!=='discord'||!hiddenServers.has(directory.catalog.rooms.get(c.remoteId)?.serverID))&&(view!=='inbox'||directory.book.preference(c.id).priority!=='unimportant')&&(!marked||marked.has(c.id))&&!isStatusConversation(c,config.matrixAccount?.userId)&&(config.emailEnabled!==false||c.kind!=='email')&&!c.isArchived&&(source==='all'||c.source===source)&&(conversationMatches(c.title,query)));
  candidates.sort((a,b)=>(Date.parse(b.timestamp)||0)-(Date.parse(a.timestamp)||0));
  let matrixCount=0;
  let items=candidates.filter(c=>!c.id.startsWith('matrix:')||matrixCount++<200||pinned.has(c.id)).map(c=>directory.enrichConversation(c));
@@ -190,7 +191,7 @@ async function inbox(url){
  });
  if(!continuation&&(source==='all'||source==='iphone')&&(!marked||marked.some(id=>id.startsWith('blueferry:'))))load('iphone',async()=>{
   const threads=presentThreads(await blueCached('ListThreads','u',[marked?500:200]));
-  items.push(...threads.filter(t=>!query||t.name.toLowerCase().includes(query.toLowerCase())).map(t=>({id:'blueferry:'+t.key,remoteId:t.key,kind:'phone',source:'iphone',title:t.name,preview:t.messages?.at(-1)?.body||'',unread:!!t.unread,timestamp:t.last_ts,participants:t.recipients||[],canReply:false,canReact:false,canSend:!!t.reply_ready,blue:t})));
+  items.push(...threads.filter(t=>conversationMatches(t.name,query)).map(t=>({id:'blueferry:'+t.key,remoteId:t.key,kind:'phone',source:'iphone',title:t.name,preview:t.messages?.at(-1)?.body||'',unread:!!t.unread,timestamp:t.last_ts,participants:t.recipients||[],canReply:false,canReact:false,canSend:!!t.reply_ready,blue:t})));
  });
  for(const a of mailAccounts()){
   const key='mail:'+a.id;
@@ -236,7 +237,7 @@ export const server=http.createServer(async(req,res)=>{try{
   return json(res,archive.store.search(url.searchParams.get('query')||'',{limit:url.searchParams.get('limit')||60,offset:url.searchParams.get('offset')||0}));
  }
  if(p==='/api/connections'&&req.method==='GET')return json(res,await connections(url.searchParams.get('refresh')==='true'));
- if(p==='/api/inbox'&&req.method==='GET')return json(res,await readCache.get('inbox:visibility-v2:'+createHash('sha256').update(JSON.stringify(config.discordAttention||null)).digest('hex').slice(0,12)+':'+(config.emailEnabled===false?'email-paused:':'')+queryKey(url),async()=>{const page=await inbox(url);setImmediate(()=>warmConversations(page.items));return page},{maxAge:5000,fresh:url.searchParams.get('fresh')==='true',seed:()=>seedInbox(url)}));
+ if(p==='/api/inbox'&&req.method==='GET')return json(res,await readCache.get('inbox:visibility-v3:'+createHash('sha256').update(JSON.stringify(config.discordAttention||null)).digest('hex').slice(0,12)+':'+(config.emailEnabled===false?'email-paused:':'')+queryKey(url),async()=>{const page=await inbox(url);setImmediate(()=>warmConversations(page.items));return page},{maxAge:5000,fresh:url.searchParams.get('fresh')==='true',seed:()=>seedInbox(url)}));
  if(p==='/api/discord/servers'&&req.method==='GET'){await directory.refresh();const rooms=[...directory.catalog.rooms.values()].filter(r=>r.network==='discord');return json(res,{items:directory.catalog.servers.map(g=>({...g,preferred:!config.discordAttention||(config.discordAttention.visibleServerIDs||[]).includes(g.id),channelCount:rooms.filter(r=>r.serverID===g.id).length})).sort((a,b)=>a.name.localeCompare(b.name)),directMessageCount:rooms.filter(r=>!r.serverID).length})}
  if(p==='/api/contacts'&&req.method==='GET'){directory.refresh().catch(()=>{});return json(res,{items:directory.book.list(url.searchParams.get('query')||''),errors:directory.catalog.errors})}
  if(p==='/api/slack/cache-profiles'&&req.method==='POST'){const b=await input(req);return json(res,await cacheSlackProfiles(b.workspace,{dataDir,directory,cache:readCache,photos:b.photos!==false}))}

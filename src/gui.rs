@@ -47,6 +47,7 @@ pub struct Gui {
     appearance_smoke: Option<AppearanceSmoke>,
     scroll_to: Option<String>,
     unread_marker: Option<String>,
+    search_due: Option<f64>,
     search_focus: bool,
     message_search: bool,
     reaction_target: Option<ReactionPicker>,
@@ -101,6 +102,7 @@ impl Gui {
             appearance_smoke: None,
             scroll_to: None,
             unread_marker: None,
+            search_due: None,
             search_focus: false,
             message_search: false,
             reaction_target: None,
@@ -630,8 +632,8 @@ impl Gui {
                 ui.horizontal(|ui| {
                     let compact = ui.available_width() < 295.;
                     let size = if compact { 12. } else { 14. };
-                    if ui.selectable_label(!self.message_search, RichText::new("Conversations").size(size)).clicked() { self.message_search = false; }
-                    if ui.selectable_label(self.message_search, RichText::new("Message text").size(size)).clicked() { self.message_search = true; self.run_search(ctx); }
+                    if ui.selectable_label(!self.message_search, RichText::new("Conversations").size(size)).clicked() { self.message_search = false; self.search_due = Some(0.0); }
+                    if ui.selectable_label(self.message_search, RichText::new("Message text").size(size)).clicked() { self.message_search = true; self.search_due = Some(0.0); }
                 });
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.search)
@@ -642,18 +644,27 @@ impl Gui {
                     search.request_focus();
                     self.search_focus = false;
                 }
-                if self.search.is_empty() && !self.app.search.is_empty() {
-                    self.app.search.clear();
-                    self.app.selection = 0;
-                    self.app.refresh(false);
+                let now = ui.input(|i| i.time);
+                if search.changed() {
+                    self.search_seq += 1;
+                    self.search_results = Value::Null;
+                    self.search_busy = self.message_search && !self.search.trim().is_empty();
+                    self.search_due = Some(now + if self.search.trim().is_empty() { 0.0 } else { 0.2 });
                 }
-                if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.message_search {
-                    self.app.search = self.search.clone();
-                    self.app.selection = 0;
-                    self.app.refresh(false);
-                }
-                if !self.search.is_empty() && (ui.small_button("Search").clicked() || (self.message_search && search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))) {
-                    if self.message_search { self.run_search(ctx); } else { self.app.search = self.search.clone(); self.app.refresh(false); }
+                let submit = !self.search.is_empty() && (ui.small_button("Search").clicked()
+                    || (search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))));
+                if submit || self.search_due.is_some_and(|due| now >= due) {
+                    self.search_due = None;
+                    if self.message_search {
+                        self.search_busy = false;
+                        self.run_search(ctx);
+                    } else if self.app.search != self.search || submit {
+                        self.app.search = self.search.clone();
+                        self.app.selection = 0;
+                        self.app.refresh(false);
+                    }
+                } else if let Some(due) = self.search_due {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(due - now));
                 }
                 if self.message_search {
                     if self.search_busy { ui.spinner(); }
@@ -664,7 +675,7 @@ impl Gui {
                             self.app.account_visible(&chat).then_some((hit.clone(), chat))
                         }).collect();
                     egui::ScrollArea::vertical().id_salt("search-results").show(ui, |ui| {
-                        if hits.is_empty() && !self.search_busy { ui.label("No results. Enter text and press Search."); }
+                        if hits.is_empty() && !self.search_busy { ui.label("No matching messages."); }
                         for (hit, chat) in hits {
                             let text = hit["message"]["text"].as_str().unwrap_or("");
                             let saved = if hit["archived"] == true { " · archive" } else { " · saved locally" };

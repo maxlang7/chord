@@ -1,3 +1,4 @@
+import {conversationMatches} from './search.mjs';
 import {mkdir} from 'node:fs/promises';
 import path from 'node:path';
 import {randomBytes} from 'node:crypto';
@@ -297,7 +298,7 @@ export class MatrixProvider{
    if(method==='POST'){const result=await this.client.rooms.create({invite:body.participantIDs,isDirect:body.type==='single',name:body.title,preset:'private_chat',initialState:[{type:'m.room.encryption',stateKey:'',content:{algorithm:'m.megolm.v1.aes-sha2'}}]});await this.refreshRooms();if(body.messageText)await this.client.messages.send({roomId:result.roomId,text:body.messageText});return this.getChat(result.roomId)}
    if(Date.now()-(this.lastRoomRefresh||0)>5000)await this.refreshRooms();
    let rooms=[...this.chats.values()].filter(c=>!q.has('accountIDs')||q.getAll('accountIDs').includes(c.accountID));
-   if(q.get('query'))rooms=rooms.filter(c=>c.title.toLowerCase().includes(q.get('query').toLowerCase()));if(q.get('type')&&q.get('type')!=='any')rooms=rooms.filter(c=>c.type===q.get('type'));if(q.get('unreadOnly')==='true')rooms=rooms.filter(c=>c.unreadCount||c.isMarkedUnread);if(q.get('inbox'))rooms=rooms.filter(c=>q.get('inbox')==='archive'?c.isArchived:!c.isArchived);
+   if(q.get('query'))rooms=rooms.filter(c=>conversationMatches(c.title,q.get('query')));if(q.get('type')&&q.get('type')!=='any')rooms=rooms.filter(c=>c.type===q.get('type'));if(q.get('unreadOnly')==='true')rooms=rooms.filter(c=>c.unreadCount||c.isMarkedUnread);if(q.get('inbox'))rooms=rooms.filter(c=>q.get('inbox')==='archive'?c.isArchived:!c.isArchived);
    const only=new Set(q.getAll('onlyRoom'));if(only.size)rooms=rooms.filter(room=>only.has(room.id));
    const excluded=new Set(q.getAll('excludeRoom'));if(excluded.size)rooms=rooms.filter(room=>!excluded.has(room.id));
    rooms=rooms.map(c=>roomListing(c,this.timelines.get(c.id)));

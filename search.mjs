@@ -1,3 +1,14 @@
+// Match ordered characters so abbreviations like "engtm" find "Engineering Team".
+export function conversationMatches(title, query) {
+ const needle = [...query.trim().toLowerCase()];
+ if (!needle.length) return true;
+ let index = 0;
+ for (const char of (title || '').toLowerCase()) {
+  if (char === needle[index] && ++index === needle.length) return true;
+ }
+ return false;
+}
+
 export async function searchMessages(query,{matrix,blue,mailAccounts,listMail,directory}) {
  query=query.trim();
  if(!query)return {items:[],errors:[],scope:'Search text is empty'};

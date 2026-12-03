@@ -541,12 +541,18 @@ impl App {
     }
 
     pub fn visible(&self) -> Vec<&Conversation> {
+        let demo_query = self.search.trim().to_lowercase();
         let mut chats: Vec<&Conversation> = self
             .conversations
             .iter()
             .filter(|c| {
                 self.account_visible(c)
                     && (self.source == 0 || c.source == SOURCES[self.source].0)
+                    && (!self.demo || demo_query.is_empty() || {
+                        let title = c.title.to_lowercase();
+                        let mut chars = title.chars();
+                        demo_query.chars().all(|q| chars.any(|c| c == q))
+                    })
                     && (!self.unread || c.unread)
                     && (self.show_unimportant
                         || (c.local_priority != "unimportant"
