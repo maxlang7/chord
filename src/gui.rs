@@ -2,6 +2,7 @@ mod emoji;
 mod icons;
 pub(crate) mod links;
 mod media;
+mod message_copy;
 mod theme;
 
 use crate::{
@@ -59,6 +60,7 @@ pub struct Gui {
     mention_members: BTreeMap<String, (std::time::Instant, Vec<MentionMember>)>,
     reaction_detail: Option<ReactionDetail>,
     expanded_thread: Option<(String, String)>,
+    message_copy: message_copy::Selection,
     search_busy: bool,
     search_seq: u64,
     search_results: Value,
@@ -115,6 +117,7 @@ impl Gui {
             mention_members: BTreeMap::new(),
             reaction_detail: None,
             expanded_thread: None,
+            message_copy: message_copy::Selection::default(),
             search_busy: false,
             search_seq: 0,
             search_results: Value::Null,
@@ -261,6 +264,7 @@ impl Gui {
     }
     fn choose_chat(&mut self, chat: Conversation) {
         self.expanded_thread = None;
+        self.clear_message_selection();
         self.reaction_detail = None;
         self.app.mode = Mode::Browse;
         self.app.open(chat);
@@ -1184,6 +1188,7 @@ impl Gui {
             )
             .show(ctx, |ui| {
                 let Some(chat) = self.app.active.clone() else {
+                    self.clear_message_selection();
                     ui.vertical_centered(|ui| {
                         ui.add_space(ui.available_height() * 0.32);
                         self.show_logo(ui, 64., RichText::new("Chord").size(58.).color(p.accent));
@@ -1197,6 +1202,32 @@ impl Gui {
                     });
                     return;
                 };
+                if self.message_copy.chat != chat.id {
+                    self.clear_message_selection();
+                    self.message_copy.chat.clone_from(&chat.id);
+                }
+                let can_select = self.can_select_messages(ctx);
+                self.message_copy.shift_click = can_select
+                    && ctx.input(|i| {
+                        if i.pointer.primary_pressed() {
+                            i.events.iter().any(|event| {
+                                matches!(event, egui::Event::PointerButton {
+                            button: egui::PointerButton::Primary, pressed: true, modifiers, ..
+                        } if modifiers.matches_exact(egui::Modifiers::SHIFT))
+                            })
+                        } else {
+                            self.message_copy.shift_click
+                                && (i.pointer.primary_down() || i.pointer.primary_released())
+                        }
+                    });
+                self.message_copy.row_clicked = None;
+                let messages = self.app.messages.clone();
+                let group_threads = chat.source == "slack" && chat.thread_root_id.is_none();
+                let order = message_order(&messages, group_threads);
+                let mut copy = can_select
+                    && !self.message_copy.ids.is_empty()
+                    && !text_edit_has_focus(ctx)
+                    && consume_copy_key(ctx);
                 ui.horizontal(|ui| {
                     let photo = chat
                         .contact_ids
@@ -1271,6 +1302,28 @@ impl Gui {
                 }
                 ui.add_space(10.);
                 ui.separator();
+                ui.horizontal(|ui| {
+                    ui.set_min_height(ui.spacing().interact_size.y);
+                    if self.message_copy.ids.is_empty() {
+                        ui.label(
+                            RichText::new("Shift-click to select messages")
+                                .small()
+                                .color(p.muted),
+                        );
+                    } else {
+                        ui.label(format!("{} selected", self.message_copy.ids.len()));
+                        let busy = self.message_copy.busy();
+                        copy |= ui
+                            .add_enabled(can_select && !busy, egui::Button::new("Copy (C)"))
+                            .clicked();
+                        if busy {
+                            ui.spinner();
+                        }
+                        if ui.button("Clear (Esc)").clicked() {
+                            self.clear_message_selection();
+                        }
+                    }
+                });
                 egui::TopBottomPanel::bottom("composer")
                     .frame(
                         egui::Frame::new()
@@ -1293,6 +1346,21 @@ impl Gui {
                     self.unread_marker = Some(id.clone());
                     self.scroll_to = Some(id);
                 }
+                let ids: BTreeSet<_> = messages.iter().map(|m| m.id.as_str()).collect();
+                let visible: Vec<_> = order
+                    .iter()
+                    .copied()
+                    .filter(|&index| {
+                        let m = &messages[index];
+                        !group_threads
+                            || m.thread_root_id.as_ref().is_none_or(|root| {
+                                !ids.contains(root.as_str())
+                                    || self.expanded_thread.as_ref().is_some_and(
+                                        |(id, expanded)| id == &chat.id && expanded == root,
+                                    )
+                            })
+                    })
+                    .collect();
                 egui::ScrollArea::vertical()
                     .id_salt(("thread", &chat.id))
                     .auto_shrink([false, false])
@@ -1313,19 +1381,9 @@ impl Gui {
                             ui.spinner();
                             ui.label("Loading conversation…");
                         }
-                        let messages = self.app.messages.clone();
                         let mut previous_day = String::new();
-                        let group_threads = chat.source == "slack" && chat.thread_root_id.is_none();
-                        for index in message_order(&messages, group_threads) {
+                        for &index in &visible {
                             let message = &messages[index];
-                            if group_threads
-                                && let Some(root) = &message.thread_root_id
-                                && messages.iter().any(|m| &m.id == root)
-                                && self.expanded_thread.as_ref()
-                                    != Some(&(chat.id.clone(), root.clone()))
-                            {
-                                continue;
-                            }
                             let day = day_label(&message.timestamp);
                             if day != previous_day {
                                 previous_day = day.clone();
@@ -1383,7 +1441,52 @@ impl Gui {
                         }
                         ui.add_space(10.);
                     });
+                if self
+                    .app
+                    .active
+                    .as_ref()
+                    .is_none_or(|active| active.id != chat.id)
+                {
+                    self.clear_message_selection();
+                    return;
+                }
+                if let Some(clicked) = self.message_copy.row_clicked.take() {
+                    if self.message_copy.busy() {
+                        self.app.notice = "Copy canceled".into();
+                    }
+                    let visible: Vec<_> =
+                        visible.iter().map(|&i| messages[i].id.as_str()).collect();
+                    self.message_copy.extend(&clicked, &visible);
+                    ctx.memory_mut(|memory| memory.stop_text_input());
+                    ctx.request_repaint();
+                }
+                if let Some(notice) = self.message_copy.poll(ctx) {
+                    self.app.notice = notice;
+                    ctx.request_repaint();
+                }
+                if copy
+                    && let Some(notice) =
+                        self.message_copy
+                            .copy(ctx, &chat, &messages, &order, self.app.api.as_ref())
+                {
+                    self.app.notice = notice;
+                    ctx.request_repaint();
+                }
             });
+    }
+    fn can_select_messages(&self, ctx: &egui::Context) -> bool {
+        matches!(self.app.mode, Mode::Browse | Mode::Compose)
+            && self.gallery.is_empty()
+            && self.reaction_target.is_none()
+            && self.reaction_detail.is_none()
+            && ctx.memory(|memory| memory.top_modal_layer().is_none())
+            && !egui::Popup::is_any_open(ctx)
+    }
+    fn clear_message_selection(&mut self) {
+        if self.message_copy.busy() {
+            self.app.notice = "Copy canceled".into();
+        }
+        self.message_copy.clear();
     }
     fn message(
         &mut self,
@@ -1424,10 +1527,16 @@ impl Gui {
                 0.
             };
         let background = ui.painter().add(egui::Shape::Noop);
+        let shift_click = self.message_copy.shift_click;
         let mut thread_clicked = false;
         let reaction_clicked = std::cell::Cell::new(false);
         let response = ui
             .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+                if shift_click {
+                    let opacity = ui.opacity();
+                    ui.disable();
+                    ui.set_opacity(opacity);
+                }
                 egui::Frame::new()
                     .corner_radius(12)
                     .inner_margin(12)
@@ -1738,21 +1847,30 @@ impl Gui {
             })
             .response;
         let hovered = ui.rect_contains_pointer(response.rect);
-        let show_actions = hovered
-            || egui::Popup::is_id_open(ui.ctx(), more_id)
-            || self
-                .reaction_target
-                .as_ref()
-                .is_some_and(|picker| picker.message.id == m.id);
+        if hovered && ui.input(|i| i.pointer.primary_pressed()) {
+            if shift_click {
+                self.message_copy.row_clicked = Some(m.id.clone());
+            } else if !self.message_copy.ids.is_empty() && self.can_select_messages(ui.ctx()) {
+                self.clear_message_selection();
+                ui.ctx().request_repaint();
+            }
+        }
+        let selected = self.message_copy.ids.contains(&m.id);
+        let show_actions = !shift_click
+            && (hovered
+                || egui::Popup::is_id_open(ui.ctx(), more_id)
+                || self
+                    .reaction_target
+                    .as_ref()
+                    .is_some_and(|picker| picker.message.id == m.id));
         let shortcut = if hovered
+            && !shift_click
             && matches!(self.app.mode, Mode::Browse | Mode::Compose)
             && self.gallery.is_empty()
             && self.reaction_target.is_none()
             && self.reaction_detail.is_none()
             && !egui::Popup::is_any_open(ui.ctx())
-            && ui
-                .memory(|memory| memory.focused())
-                .is_none_or(|id| egui::TextEdit::load_state(ui.ctx(), id).is_none())
+            && !text_edit_has_focus(ui.ctx())
         {
             message_shortcut(ui, can_reply, can_edit)
         } else {
@@ -1770,13 +1888,23 @@ impl Gui {
             egui::Shape::rect_filled(
                 response.rect,
                 12.,
-                if show_actions {
+                if selected {
+                    fill.lerp_to_gamma(p.accent, 0.23)
+                } else if show_actions {
                     fill.lerp_to_gamma(p.raised, 0.55)
                 } else {
                     fill
                 },
             ),
         );
+        if selected {
+            ui.painter().rect_stroke(
+                response.rect,
+                12.,
+                egui::Stroke::new(1.0, p.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
         let right = response.rect.right().min(ui.clip_rect().right()) - 10.;
         let toolbar_rect = egui::Rect::from_min_size(
             egui::pos2(right - toolbar_width, response.rect.top() + 6.),
@@ -1879,6 +2007,7 @@ impl Gui {
                 });
         }
         if has_thread
+            && !shift_click
             && !reaction_clicked.get()
             && (response.clicked() || thread_clicked)
             && !response.double_clicked()
@@ -1891,7 +2020,7 @@ impl Gui {
                 self.app.load_inline_thread(&m.id);
             }
         }
-        if synced && chat.can_react {
+        if !shift_click && synced && chat.can_react {
             let activation_pos = ui.input(|input| {
                 input.pointer.interact_pos().filter(|pos| {
                     response.rect.contains(*pos)
@@ -3897,6 +4026,14 @@ impl Gui {
         }
     }
     fn handle_escape(&mut self, ctx: &egui::Context) {
+        if !self.message_copy.ids.is_empty()
+            && self.can_select_messages(ctx)
+            && !text_edit_has_focus(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.clear_message_selection();
+            return;
+        }
         if !std::mem::take(&mut self.composer_completion_open)
             && self.gallery.is_empty()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -4185,6 +4322,24 @@ fn valid_mention_id(id: &str) -> bool {
 
 fn composer_id(chat: &Conversation) -> egui::Id {
     egui::Id::new(("message-composer", &chat.id))
+}
+
+fn text_edit_has_focus(ctx: &egui::Context) -> bool {
+    ctx.memory(|memory| memory.focused())
+        .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
+}
+
+fn consume_copy_key(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|input| {
+        let pressed = input.events.iter().any(|event| matches!(event, egui::Event::Key {
+            key: egui::Key::C, pressed: true, repeat: false, modifiers, ..
+        } if modifiers.is_none() || modifiers.matches_exact(egui::Modifiers::SHIFT)));
+        if pressed {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::C);
+            input.events.retain(|event| !matches!(event, egui::Event::Text(text) if matches!(text.as_str(), "c" | "C")));
+        }
+        pressed
+    })
 }
 
 fn message_shortcut(ui: &egui::Ui, can_reply: bool, can_edit: bool) -> Option<egui::Key> {

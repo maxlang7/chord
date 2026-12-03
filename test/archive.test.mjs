@@ -11,6 +11,21 @@ import {MatrixProvider} from '../matrix-provider.mjs';
 const NOW=Date.parse('2026-11-08T12:00:00Z');
 const message=(id,days,text=id)=>({id,text,timestamp:new Date(NOW-days*DAY).toISOString(),senderName:'Zoë',attachments:[]});
 
+test('archived thread replies paginate across unrelated messages and compressed history',()=>{
+ const a=new ArchiveStore(':memory:',{now:()=>NOW});
+ try{
+  const room='matrix:!thread';
+  const replies=Array.from({length:52},(_,i)=>({...message('reply-'+i,40,'Reply '+i),threadRootID:'root'}));
+  a.recordMessages(room,[message('root',45),...replies,message('newer',1),{...message('other reply',39),threadRootID:'other root'}]);
+  a.compact({limit:60});
+  const first=a.threadPage(room,['root','absent']);
+  assert.deepEqual(first.items,replies.slice(2));
+  assert.equal(first.hasMore,true);
+  const second=a.threadPage(room,['root','absent'],JSON.parse(Buffer.from(first.oldestCursor,'base64url')));
+  assert.deepEqual(second,{items:replies.slice(0,2),hasMore:false,oldestCursor:null});
+ }finally{a.close()}
+});
+
 test('30-day archive is lossless, searchable by body and filename, and opening it does not reset age',()=>{
  const a=new ArchiveStore(':memory:',{now:()=>NOW});
  try{

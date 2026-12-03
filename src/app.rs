@@ -1076,11 +1076,7 @@ impl App {
             .parent_conversation_id
             .clone()
             .unwrap_or_else(|| chat.id.clone());
-        chat.id = format!(
-            "matrix-thread:{}:{}",
-            urlencoding::encode(&chat.remote_id),
-            urlencoding::encode(&root)
-        );
+        chat.id = Api::matrix_thread(&chat.remote_id, &root);
         chat.thread_root_id = Some(root);
         chat.parent_conversation_id = Some(parent);
         self.open(chat);
@@ -1090,11 +1086,7 @@ impl App {
             return;
         };
         let Some(api) = self.api.clone() else { return };
-        let id = format!(
-            "matrix-thread:{}:{}",
-            urlencoding::encode(&chat.remote_id),
-            urlencoding::encode(root)
-        );
+        let id = Api::matrix_thread(&chat.remote_id, root);
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let response = api.fresh().messages(&id, None).await;

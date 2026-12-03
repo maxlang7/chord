@@ -70,6 +70,8 @@ async function cachedMessages(id,url){
  if(c.kind==='archive'){
   let before=null;
   if(url.searchParams.has('cursor')){try{before=JSON.parse(Buffer.from(url.searchParams.get('cursor'),'base64url').toString());if(!Number.isSafeInteger(before.at)||!Number.isSafeInteger(before.seq))throw new Error()}catch{throw Object.assign(new Error('Invalid archive cursor'),{status:400})}}
+  const roots=url.searchParams.getAll('threadRoot');
+  if(roots.length)return archive.store.threadPage(c.id,roots,before);
   return archive.store.page(c.id,{before,around:before?null:c.anchor,version:before?null:c.version});
  }
  const context={conversationID:c.threadRoot?'matrix:'+c.remote:id};
@@ -215,7 +217,7 @@ async function inbox(url){
 }
 function parseConversation(id){const thread=id.match(/^matrix-thread:([^:]+):([^:]+)$/);if(thread){const remote=decodeURIComponent(thread[1]),threadRoot=decodeURIComponent(thread[2]);if(!remote.startsWith('!')||!threadRoot.startsWith('$'))throw Object.assign(new Error('Invalid thread identity'),{status:400});return {kind:'matrix',remote,threadRoot}};if(id.startsWith('archive:'))return {kind:'archive',...archive.store.decodeToken(id)};if(id.startsWith('matrix:'))return {kind:'matrix',remote:id.slice(7)};if(id.startsWith('blueferry:'))return {kind:'blueferry',remote:id.slice(10)};const m=id.match(/^mail:(home|cmu):(.+)$/);if(m)return {kind:'mail',account:m[1],remote:m[2]};throw Object.assign(new Error('Unknown conversation ID'),{status:400})}
 async function conversation(id,url){const c=parseConversation(id);
- if(c.kind==='matrix'){const q=new URLSearchParams();if(url.searchParams.get('fresh')==='true')q.set('fresh','true');if(url.searchParams.has('cursor'))q.set('cursor',url.searchParams.get('cursor'));if(c.threadRoot)q.set('threadRoot',c.threadRoot);return matrix('/v1/chats/'+encodeURIComponent(c.remote)+'/messages?'+q)}
+ if(c.kind==='matrix'){const q=new URLSearchParams();if(url.searchParams.get('fresh')==='true'&&!(c.threadRoot&&url.searchParams.get('contentOnly')==='true'))q.set('fresh','true');if(url.searchParams.has('cursor'))q.set('cursor',url.searchParams.get('cursor'));if(c.threadRoot)q.set('threadRoot',c.threadRoot);return matrix('/v1/chats/'+encodeURIComponent(c.remote)+'/messages?'+q)}
  if(c.kind==='mail'){const d=await readMail(c.account,c.remote);return {...d,items:d.items.map(m=>({...m,chatID:id,senderName:m.from,timestamp:m.date,linkedMessageID:null,reactions:[]}))}}
  const t=presentThreads(await blueCached('ListThreads','u',[500])).find(t=>t.key===c.remote);if(!t)throw Object.assign(new Error('Phone conversation not found'),{status:404});return {items:(t.messages||[]).map((m,i)=>({...m,id:m.handle||String(i),text:m.body,timestamp:m.timestamp,isSender:m.outgoing,senderID:m.address,senderName:m.sender||m.address||t.name,reactions:[],attachments:[]})),thread:t,hasMore:false};
 }
@@ -270,6 +272,7 @@ export const server=http.createServer(async(req,res)=>{try{
    }if(c.kind==='blueferry')return json(res,{...(await conversation(id,url)).thread,status:await blue('GetStatus')});return json(res,{account:mailAccounts().find(a=>a.id===c.account),threadID:c.remote})}
   if(action==='messages'&&req.method==='GET'){
    const page=await cachedMessages(id,url);
+   if(c.threadRoot&&url.searchParams.get('contentOnly')==='true')return json(res,page);
    return json(res,await addDiscordReactionCounts(id,page,url.searchParams.get('fresh')==='true'));
   }
   const b=await input(req);if(action==='send'&&req.method==='POST')return json(res,await send(id,b));

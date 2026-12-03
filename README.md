@@ -103,6 +103,10 @@ and sending from a thread stays in that thread. Opening a thread alone does not
 mark the entire channel read. Thread reply counts show at least the locally known
 replies and expand as history is fetched.
 
+Shift-click a message, then Shift-click another to select the range between
+them. Press C to copy the selected messages with their thread replies, even when
+the threads are collapsed. Press Esc to clear the selection.
+
 The composer supports Shift+Enter for a newline, file picking, and drag and drop
 for chat attachments. Enter or Review & send opens a confirmation with the exact
 text and recipient. Failed sends retain the text. Late send and upload results

@@ -134,6 +134,21 @@ export class ArchiveStore {
   const hasMore=!!oldest&&!!this.db.prepare('SELECT 1 FROM current_messages WHERE namespace=? AND conversation_id=? AND (event_at<? OR (event_at=? AND seq<?)) LIMIT 1').get(this.namespace,id,oldest.event_at,oldest.event_at,oldest.seq);
   return {items,hasMore,oldestCursor:hasMore?Buffer.from(JSON.stringify({at:oldest.event_at,seq:oldest.seq})).toString('base64url'):null,archive:true};
  }
+ threadPage(id,roots,before){
+  roots=new Set(roots);
+  const rows=this.db.prepare('SELECT r.payload,r.codec,c.event_at,c.seq FROM current_messages c JOIN records r ON r.seq=c.seq WHERE c.namespace=? AND c.conversation_id=? AND (c.event_at<? OR (c.event_at=? AND c.seq<?)) ORDER BY c.event_at DESC,c.seq DESC').iterate(this.namespace,id,before?.at??Number.MAX_SAFE_INTEGER,before?.at??Number.MAX_SAFE_INTEGER,before?.seq??Number.MAX_SAFE_INTEGER);
+  const items=[];
+  let oldest;
+  let hasMore=false;
+  for(const row of rows){
+   const message=unpackJSON(row.payload,row.codec);
+   if(!roots.has(message.threadRootID)||message.id===message.threadRootID)continue;
+   if(items.length===50){hasMore=true;break}
+   items.push(message);
+   oldest=row;
+  }
+  return {items:items.reverse(),hasMore,oldestCursor:hasMore?Buffer.from(JSON.stringify({at:oldest.event_at,seq:oldest.seq})).toString('base64url'):null};
+ }
  search(query,{limit=60,offset=0}={}){
   limit=Math.max(1,Math.min(200,Math.trunc(Number(limit))||60));offset=Math.max(0,Math.min(1000000,Math.trunc(Number(offset))||0));
   const match=literalQuery(query);if(!match)return {items:[],hasMore:false,scope:'All locally retained messages, including compressed archives'};
