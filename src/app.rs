@@ -1501,8 +1501,10 @@ impl App {
         if let Some(pending) = self.pending_reactions.iter_mut().find(|pending| {
             pending.chat_id == chat_id && pending.message_id == message_id && pending.key == key
         }) {
-            pending.desired = add;
-            pending.accepted = false;
+            if pending.desired != add {
+                pending.desired = add;
+                pending.accepted = false;
+            }
         } else {
             self.pending_reactions.push(PendingReaction {
                 chat_id: chat_id.to_owned(),
@@ -1550,7 +1552,7 @@ impl App {
     fn pump_reactions(&mut self) {
         let mut jobs = Vec::new();
         for pending in &mut self.pending_reactions {
-            if pending.sent.is_some() {
+            if pending.accepted || pending.sent.is_some() {
                 continue;
             }
             self.reaction_seq += 1;
@@ -3252,6 +3254,24 @@ mod tests {
                 .any(|reaction| reaction["participantName"] == "Sam")
         );
         assert!(app.notice.contains("offline"));
+    }
+    #[test]
+    fn accepted_reaction_waits_for_history_without_resending() {
+        let mut app = App::new(None, false);
+        app.queue_reaction("room", "m", "👍", true);
+        let revision = app.pending_reactions[0].sent.unwrap().0;
+        app.tx
+            .send(Response::Reaction(revision, Ok(json!({"success": true}))))
+            .unwrap();
+        app.poll();
+        assert!(app.pending_reactions[0].accepted);
+        assert!(app.pending_reactions[0].sent.is_none());
+
+        app.queue_reaction("room", "m", "👍", true);
+        assert_eq!(app.reaction_seq, revision);
+
+        app.queue_reaction("room", "m", "👍", false);
+        assert_eq!(app.pending_reactions[0].sent, Some((revision + 1, false)));
     }
     #[test]
     fn a_later_reaction_click_wins_over_an_older_response() {
