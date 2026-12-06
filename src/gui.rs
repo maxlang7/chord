@@ -2,6 +2,7 @@ mod emoji;
 mod icons;
 pub(crate) mod links;
 mod media;
+mod video;
 mod theme;
 
 use crate::{
@@ -39,6 +40,7 @@ pub struct Gui {
     icon_style: icons::IconStyle,
     search: String,
     gallery: Vec<Target>,
+    video: Option<video::Player>,
     gallery_index: usize,
     file_busy: bool,
     profile_name: String,
@@ -94,6 +96,7 @@ impl Gui {
             icon_style: icons::IconStyle::from_setting(settings["iconStyle"].as_str()),
             search: String::new(),
             gallery: vec![],
+            video: None,
             gallery_index: 0,
             file_busy: false,
             profile_name: String::new(),
@@ -1655,6 +1658,15 @@ impl Gui {
                                                 .unwrap_or(0);
                                         }
                                     } else {
+                                        if video::is_video(a)
+                                            && ui.button(format!("▶ Play {}", target.name())).clicked()
+                                        {
+                                            self.video = Some(video::Player::open(
+                                                target.clone(),
+                                                self.app.api.clone(),
+                                                ui.ctx(),
+                                            ));
+                                        }
                                         if ui
                                             .button(
                                                 RichText::new(format!(
@@ -1737,6 +1749,7 @@ impl Gui {
         let shortcut = if hovered
             && matches!(self.app.mode, Mode::Browse | Mode::Compose)
             && self.gallery.is_empty()
+            && self.video.is_none()
             && self.reaction_target.is_none()
             && self.reaction_detail.is_none()
             && !egui::Popup::is_any_open(ui.ctx())
@@ -3290,6 +3303,11 @@ impl Gui {
             _ => {}
         }
         self.gallery_window(ctx, p);
+        if let Some(player) = &mut self.video
+            && player.show(ctx)
+        {
+            self.video = None;
+        }
     }
     fn contacts_window(&mut self, ctx: &egui::Context, p: Palette) {
         let mut open = true;
@@ -3872,6 +3890,7 @@ impl Gui {
     fn handle_escape(&mut self, ctx: &egui::Context) {
         if !std::mem::take(&mut self.composer_completion_open)
             && self.gallery.is_empty()
+            && self.video.is_none()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.app.mode = if self.app.mode == Mode::Confirm {

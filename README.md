@@ -88,9 +88,12 @@ resume. The API reads this setting on each request.
 
 Choose an account and a conversation. The thread shows sender names, profile
 photos where available, inline image previews, native reply references, and
-reactions. Images open in a gallery with save and Open in Brave actions. Other
-attachments have a Save button. Downloads use `private/downloads/`, create new
-files without overwriting, and sanitize source filenames. Media is capped at
+reactions. Images open in a gallery with save and Open in Brave actions. Select
+Play on a video attachment to watch it in Chord with libmpv. The player has
+play, pause, and seeking. Press Escape to close it. The NixOS launcher provides
+libmpv. Other builds need libmpv available to the dynamic loader. Attachments
+can also be saved. Downloads use `private/downloads/`, create new files without
+overwriting, and sanitize source filenames. Media is capped at
 20 MB. Web links open in Brave. Remote email tracking images are not fetched.
 
 Slack messages have an Open thread button, or a reply-count button when replies

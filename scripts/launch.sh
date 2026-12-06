@@ -6,9 +6,9 @@ cd -- "$chord_root"
 umask 077
 mkdir -p private
 # nix-shell launch.nix takes about a second before Python starts, and it only
-# exists to put Wayland and GL on LD_LIBRARY_PATH. Remember that path and exec
+# exists to put Wayland, GL, and libmpv on LD_LIBRARY_PATH. Remember that path and exec
 # the client with the session Python so the keybind does not pay for Nix.
-libs=private/gui-libs
+libs=private/gui-libs-mpv
 exec >> private/desktop-client.log 2>&1
 if [[ ! -s $libs ]]; then
   /run/current-system/sw/bin/nix-shell "$chord_root/launch.nix" --run 'printf %s "$LD_LIBRARY_PATH"' > "$libs"
