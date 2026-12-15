@@ -68,6 +68,19 @@ export class Directory{
    :[...(discord||[])].map(([name,mxc])=>({name,mxc}));
   return {...details,participants:{...participants,items},customEmoji};
  }
+ senderKey(message,source){
+  if(source.startsWith('mail:'))return mailbox(message.from||message.senderName).key;
+  if(source==='iphone')return phoneIdentity(message.senderID||message.address)||message.senderID;
+  return message.senderID;
+ }
+ senderDetails(message,source){
+  const key=this.senderKey(message,source);
+  if(key&&!this.book.person(key))this.book.observe({key,source,name:usableName(message.senderName)?message.senderName:null});
+  const resolved=this.book.name(key,message.senderName);
+  const isSender=!!message.isSender||this.catalog.selfIds.has(key)||!!(key&&key===this.config().matrixAccount?.userId);
+  const fallback=source==='iphone'?'Phone contact':source==='slack'?'Slack contact':source==='discord'?'Discord contact':'Unknown contact';
+  return {isSender,senderName:isSender?'You':resolved||fallback,senderContactID:this.book.person(key)?.id||null,contactResolved:!!resolved};
+ }
  enrichConversation(c){
   const room=this.catalog.rooms.get(c.remoteId);
   const self=this.catalog.selfIds;
@@ -85,14 +98,15 @@ export class Directory{
   if(direct){const stamp=room?.activity?.lastMessageAt||Date.parse(c.timestamp)||0;for(const id of contactIDs){const p=this.book.data.people[id];if(p&&stamp>(p.lastInteractionAt||0)){p.lastInteractionAt=stamp;this.book.dirty=true}}}
   const avatarContacts=!direct&&['slack','discord','whatsapp'].includes(c.source)
    ? contactIDs.map(id=>this.book.data.people[id]).filter(p=>p&&!p.identities.some(i=>i.isBot)&&!/[（(]bot[）)]\s*$/i.test(this.book.present(p).name)).slice(0,3).map(p=>({id:p.id,name:this.book.present(p).name})) : [];
-  const accountKey=c.source==='slack'&&room?.workspaceID?`slack:${room.workspaceID}`:(c.source||'matrix');
-  const accountName=c.source==='slack'&&room?.workspaceName?room.workspaceName:null;
+  const accountKey=c.source==='slack'?(room?.workspaceID?`slack:${room.workspaceID}`:c.accountKey||'slack'):(c.source||'matrix');
+  const accountName=c.source==='slack'?(room?.workspaceName||c.accountName||null):null;
   const catalogActivity=room?.activity;
   const channelActivity=Date.parse(c.lastActivity);
   const timestamp=Number.isFinite(channelActivity)?channelActivity:Math.max(catalogActivity?.lastMessageAt||0,Date.parse(c.timestamp)||0);
   const ownPreview=c.previewIsSender===true||Boolean(c.previewSenderID&&(self.has(c.previewSenderID)||c.previewSenderID===this.config().matrixAccount?.userId));
   const previewSenderName=ownPreview?'You':this.book.name(c.previewSenderID,c.previewSenderName)||c.previewSenderName||'';
-  const enriched={...c,avatarContacts,previewSenderName,serverID:room?.serverID||null,serverName:room?.serverName||null,accountKey,accountName,channelID:room?.portalId||null,channelName:room?.title||null,...(catalogActivity?{activity:{...catalogActivity,lastMessageAt:timestamp}}:{}),direct,groupDM:!!room?.groupDM,contactIDs,knownContact:contactIDs.some(id=>{const p=this.book.data.people[id];return p?.customName||p?.favorite||p?.identities.some(i=>i.source!=='email')}),isBot:direct&&!!this.book.person(other)?.identities.some(i=>i.isBot),title:direct&&resolved&&c.kind!=='email'?resolved:c.title,...(Number.isFinite(channelActivity)||catalogActivity?.lastMessageAt?{timestamp:new Date(timestamp).toISOString()}:{})};this.conversations.set(c.id,enriched);return enriched;
+  const previewMessage=c.previewMessage?{...c.previewMessage,...this.senderDetails(c.previewMessage,c.source||'matrix')}:undefined;
+  const enriched={...c,previewMessage,avatarContacts,previewSenderName,serverID:room?.serverID||null,serverName:room?.serverName||null,accountKey,accountName,channelID:room?.portalId||null,channelName:room?.title||null,...(catalogActivity?{activity:{...catalogActivity,lastMessageAt:timestamp}}:{}),direct,groupDM:!!room?.groupDM,contactIDs,knownContact:contactIDs.some(id=>{const p=this.book.data.people[id];return p?.customName||p?.favorite||p?.identities.some(i=>i.source!=='email')}),isBot:direct&&!!this.book.person(other)?.identities.some(i=>i.isBot),title:direct&&resolved&&c.kind!=='email'?resolved:c.title,...(Number.isFinite(channelActivity)||catalogActivity?.lastMessageAt?{timestamp:new Date(timestamp).toISOString()}:{})};this.conversations.set(c.id,enriched);return enriched;
  }
  async profile(key){
   if(!/^@[^:]+:chord\.local$/.test(key)||this.profiles.get(key)>Date.now())return;
@@ -102,7 +116,7 @@ export class Directory{
  }
  async enrichMessages(items,conversation){
   const source=conversation.source||conversation.accountID||'matrix';
-  const keyFor=m=>source.startsWith('mail:')?mailbox(m.from||m.senderName).key:source==='iphone'?(phoneIdentity(m.senderID||m.address)||m.senderID):m.senderID;
+  const keyFor=m=>this.senderKey(m,source);
   const reactionIDs=items.flatMap(m=>(m.reactions||[]).map(r=>r?.participantID).filter(id=>id&&!this.catalog.selfIds.has(id)&&!this.book.name(id)));
   const unknown=[...new Set([...items.filter(m=>!m.isSender&&!this.book.name(keyFor(m))).map(keyFor),...reactionIDs].filter(Boolean))];
   if(!this.profileWork)this.profileWork=(async()=>{for(let i=0;i<unknown.length;i+=4)await Promise.all(unknown.slice(i,i+4).map(k=>this.profile(k)));await this.book.save()})().catch(()=>{}).finally(()=>{this.profileWork=null});
@@ -111,15 +125,11 @@ export class Directory{
   const participantName=id=>{if(!id)return null;if(this.catalog.selfIds.has(id))return 'You';return this.book.name(id)};
   const emoji=source==='slack'?this.catalog.slackEmoji?.get(conversation.workspaceID):null;
   const result=items.map(m=>{
-   const key=keyFor(m);if(source.startsWith('mail:'))this.observeMail(m.from||m.senderName);
-   if(key&&!this.book.person(key))this.book.observe({key,source,name:usableName(m.senderName)?m.senderName:null});
-   const p=this.book.person(key),resolved=this.book.name(key,m.senderName);
-   const isSender=m.isSender||this.catalog.selfIds.has(key);
-   const fallback=source==='iphone'?'Phone contact':source==='slack'?'Slack contact':source==='discord'?'Discord contact':'Unknown contact';
+   if(source.startsWith('mail:'))this.observeMail(m.from||m.senderName);
    const reactions=Array.isArray(m.reactions)?m.reactions.map(r=>{const name=participantName(r?.participantID);return name?{...r,participantName:name}:r}):m.reactions;
    const text=String(m.text||'').replace(/<@!?([a-zA-Z0-9]+)>/g,(whole,id)=>mentionMap.get(id.toLowerCase())?'@'+mentionMap.get(id.toLowerCase()):whole);
    const emotes=messageEmotes(text, emoji);
-   return {...m,isSender,senderName:isSender?'You':resolved||fallback,senderContactID:p?.id||null,contactResolved:!!resolved,reactions,text,...(emotes.length?{emotes}:{})};
+   return {...m,...this.senderDetails(m,source),reactions,text,...(emotes.length?{emotes}:{})};
   });
   const spoken=new Map();
   for(const m of result)if(m.senderID&&(m.isSender||m.contactResolved))spoken.set(m.senderID,m.senderName);

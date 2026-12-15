@@ -71,6 +71,13 @@ impl Api {
     pub fn conversation(id: &str, action: &str) -> String {
         format!("/api/conversations/{}/{}", urlencoding::encode(id), action)
     }
+    pub fn matrix_thread(room: &str, root: &str) -> String {
+        format!(
+            "matrix-thread:{}:{}",
+            urlencoding::encode(room),
+            urlencoding::encode(root)
+        )
+    }
     #[allow(clippy::too_many_arguments)]
     pub async fn inbox(
         &self,

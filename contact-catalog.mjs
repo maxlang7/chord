@@ -5,7 +5,7 @@ import path from 'node:path';
 // identifiers, and activity counts; authentication columns are never read.
 export function readContactCatalog(dataDir, owner='@max:chord.local') {
  const identities=[],servers=[],rooms=new Map(),selfIds=new Set([owner]),slackEmoji=new Map(),slackEmojiCatalog=new Map(),discordEmoji=new Map();
- const errors=[];
+ const errors=[],slackWorkspaces=new Map();
  for(const network of ['slack','discord','whatsapp']){
   let db;
   try{
@@ -29,6 +29,10 @@ export function readContactCatalog(dataDir, owner='@max:chord.local') {
    }else{
     mine=query('SELECT id FROM user_login WHERE user_mxid=?',owner).map(r=>r.id.toLowerCase());
     const workspaces=network==='slack'?new Map(query('SELECT id,remote_name FROM user_login').map(r=>[r.id.split('-')[0].toLowerCase(),r.remote_name?.split(' - ')[0]])):new Map();
+    if(network==='slack')for(const id of mine){
+     const team=id.split('-')[0].toUpperCase();
+     if(/^T[A-Z0-9]+$/.test(team))slackWorkspaces.set('slack:'+team,workspaces.get(team.toLowerCase())||team);
+    }
     for(const p of query('SELECT id,name,is_bot,identifiers FROM ghost')){
      let aliases=[];try{aliases=JSON.parse(p.identifiers)||[]}catch{}
      identities.push({key:`@${network}_${p.id}:chord.local`,source:network,name:p.name,rank:network==='slack'?80:50,isBot:!!p.is_bot,label:workspaces.get(p.id.split('-')[0].toLowerCase()),aliases:aliases.filter(x=>typeof x==='string')});
@@ -68,6 +72,7 @@ export function readContactCatalog(dataDir, owner='@max:chord.local') {
     for(const r of query("SELECT id,receiver,mxid,name,room_type,other_user_id FROM portal WHERE mxid IS NOT NULL AND mxid!='' AND room_type!='space'")){
      const team=String(r.id||'').split('-')[0];
      const slackWorkspace=network==='slack'&&/^T[A-Z0-9]+$/.test(team);
+     if(slackWorkspace)slackWorkspaces.set('slack:'+team,workspaces.get(team.toLowerCase())||team);
      rooms.set(r.mxid,{network,title:r.name,direct:r.room_type==='dm',groupDM:r.room_type==='group_dm',otherUser:r.other_user_id?`@${network}_${r.other_user_id}:chord.local`:null,portalId:r.id,receiver:r.receiver,...(slackWorkspace?{workspaceID:team,workspaceName:workspaces.get(team.toLowerCase())||null}:{})});
     }
     if(network==='whatsapp'){
@@ -112,5 +117,5 @@ export function readContactCatalog(dataDir, owner='@max:chord.local') {
    }
   }catch(e){errors.push({source:network,error:e.code||e.name})}finally{db?.close()}
  }
- return {identities,servers,rooms,selfIds,errors,slackEmoji,slackEmojiCatalog,discordEmoji};
+ return {identities,servers,rooms,selfIds,errors,slackWorkspaces,slackEmoji,slackEmojiCatalog,discordEmoji};
 }

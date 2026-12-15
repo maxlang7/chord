@@ -63,7 +63,7 @@ pub enum Event {
     Notice(String),
     Search(u64, Result<serde_json::Value, String>),
     ComposerRoom(String, Vec<MentionMember>, Vec<RoomEmoji>),
-    DiscordEmojis(String, Result<Vec<DiscordEmoji>, String>),
+    DiscordEmojis(String, Result<DiscordCatalog, String>),
     DiscordReaction(String, String, Result<String, String>),
 }
 
@@ -84,6 +84,13 @@ pub struct RoomEmoji {
     pub mxc: Option<String>,
     #[serde(default)]
     pub thumbnail: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub struct DiscordCatalog {
+    pub items: Vec<DiscordEmoji>,
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 #[derive(Clone, serde::Deserialize)]

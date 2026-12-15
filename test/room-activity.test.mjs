@@ -96,3 +96,15 @@ test('Matrix inbox pages advance independently of pinned rows',async()=>{
  const inbox=await p.request('/v1/chats?limit=2&accountIDs=slack&excludeRoom=!5&excludeRoom=!1&includeRoom=!1');
  assert.deepEqual(inbox.items.map(x=>x.id),['!4','!3']);
 });
+
+test('chat search applies fuzzy matching within the selected account before paging', async () => {
+ const provider = new MatrixProvider({}, {userId:'@me'}, {save:false});
+ provider.lastRoomRefresh = Date.now();
+ for (const [id, accountID, title] of [
+  ['!a', 'slack', 'Engineering Team'], ['!b', 'slack', 'General'],
+  ['!c', 'discord', 'Engineering Team'],
+ ]) provider.chats.set(id, {id, accountID, title});
+ const page = await provider.request('/v1/chats/search?query=engtm&accountIDs=slack&limit=1');
+ assert.deepEqual(page.items.map(room => room.id), ['!a']);
+ assert.equal(page.hasMore, false);
+});

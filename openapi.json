@@ -24,6 +24,70 @@
     }
   },
   "paths": {
+    "/api/scheduled": {
+      "get": {
+        "summary": "List pending, sending, and failed scheduled messages",
+        "responses": {"200": {"description": "Scheduled messages in items"}}
+      },
+      "post": {
+        "summary": "Schedule a send in a writable conversation",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["conversationID", "sendAt", "body"],
+                "properties": {
+                  "conversationID": {"type": "string"},
+                  "sendAt": {"type": "string", "format": "date-time"},
+                  "title": {"type": "string"},
+                  "requestID": {"type": "string", "format": "uuid", "description": "Optional stable ID for retrying the same create request"},
+                  "body": {"type": "object", "description": "Same payload as the conversation send endpoint"}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {"description": "Scheduled message ID and send time"},
+          "400": {"description": "Invalid message or send time"},
+          "422": {"description": "Conversation or attachment unavailable for scheduling"}
+        }
+      }
+    },
+    "/api/scheduled/{id}": {
+      "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+      "patch": {
+        "summary": "Reschedule or retry a scheduled send",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["sendAt"],
+                "properties": {"sendAt": {"type": "string", "format": "date-time"}}
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {"description": "Scheduled message ID and updated send time"},
+          "400": {"description": "Invalid send time"},
+          "404": {"description": "Scheduled message not found"},
+          "409": {"description": "Send already in progress"}
+        }
+      },
+      "delete": {
+        "summary": "Cancel a scheduled send",
+        "responses": {
+          "200": {"description": "Canceled scheduled message ID"},
+          "404": {"description": "Scheduled message not found"},
+          "409": {"description": "Send already in progress"}
+        }
+      }
+    },
     "/api/status": {
       "get": {
         "summary": "Runtime configuration",
@@ -58,7 +122,7 @@
     },
     "/api/inbox": {
       "get": {
-        "summary": "Unified inbox with source, view, query, unread, cursor and server parameters",
+        "summary": "Unified inbox with source (including slack:<teamID>), view, query, unread, cursor and server parameters",
         "responses": {
           "200": {
             "description": "JSON result"

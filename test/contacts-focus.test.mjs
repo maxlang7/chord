@@ -187,6 +187,18 @@ test('inbox previews say You for the signed-in account and its bridge identities
  assert.equal(directory.enrichConversation({...conversation,previewSenderID:other}).previewSenderName,'max');
 });
 
+test('a preview opens with the same contact name and profile as the history message',async()=>{
+ const book=memoryBook(),senderID='@slack_team-pat:chord.local';
+ book.observe({key:senderID,name:'Pat'});
+ const directory=new Directory(book,{blue:async()=>[],config:()=>({})});
+ const message={id:'$one',text:'Hello',senderID,senderName:senderID};
+ const chat=directory.enrichConversation({id:'matrix:!room',source:'slack',previewMessage:message});
+ const [history]=await directory.enrichMessages([message],chat);
+ assert.equal(chat.previewMessage.senderName,'Pat');
+ assert.equal(chat.previewMessage.senderContactID,book.person(senderID).id);
+ assert.equal(chat.previewMessage.senderContactID,history.senderContactID);
+});
+
 test('every inbox view sorts by recency, even when an older item has a higher importance score',()=>{
  const book=memoryBook();
  for(const id of ['new','old','invalid'])book.data.conversations[id]={priority:'important'};

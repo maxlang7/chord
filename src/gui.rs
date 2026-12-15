@@ -3,6 +3,7 @@ mod icons;
 pub(crate) mod links;
 mod media;
 mod video;
+mod message_copy;
 mod theme;
 
 use crate::{
@@ -12,7 +13,7 @@ use crate::{
     model::{Conversation, Message, day_label, one_line, source_label, time_label},
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
-use media::{DiscordEmoji, Entry, Event, Media, MentionMember, Request, RoomEmoji};
+use media::{DiscordCatalog, DiscordEmoji, Entry, Event, Media, MentionMember, Request, RoomEmoji};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -43,16 +44,18 @@ pub struct Gui {
     video: Option<video::Player>,
     gallery_index: usize,
     file_busy: bool,
+    image_clipboard: Option<arboard::Clipboard>,
     profile_name: String,
     profile_id: String,
     settings_path: PathBuf,
     appearance_smoke: Option<AppearanceSmoke>,
     scroll_to: Option<String>,
     unread_marker: Option<String>,
+    search_due: Option<f64>,
     search_focus: bool,
-    message_search: bool,
     reaction_target: Option<ReactionPicker>,
     discord_emoji: BTreeMap<String, Option<Result<Vec<DiscordEmoji>, String>>>,
+    discord_roles: BTreeMap<String, Vec<String>>,
     discord_emoji_requested: BTreeMap<String, std::time::Instant>,
     room_custom_emoji: BTreeMap<String, Vec<RoomEmoji>>,
     emoji_usage: BTreeMap<String, BTreeSet<String>>,
@@ -60,6 +63,7 @@ pub struct Gui {
     mention_members: BTreeMap<String, (std::time::Instant, Vec<MentionMember>)>,
     reaction_detail: Option<ReactionDetail>,
     expanded_thread: Option<(String, String)>,
+    message_copy: message_copy::Selection,
     search_busy: bool,
     search_seq: u64,
     search_results: Value,
@@ -99,16 +103,18 @@ impl Gui {
             video: None,
             gallery_index: 0,
             file_busy: false,
+            image_clipboard: None,
             profile_name: String::new(),
             profile_id: String::new(),
             settings_path,
             appearance_smoke: None,
             scroll_to: None,
             unread_marker: None,
+            search_due: None,
             search_focus: false,
-            message_search: false,
             reaction_target: None,
             discord_emoji: BTreeMap::new(),
+            discord_roles: BTreeMap::new(),
             discord_emoji_requested: BTreeMap::new(),
             room_custom_emoji: BTreeMap::new(),
             emoji_usage: serde_json::from_value(settings["reactionUsage"].clone())
@@ -117,6 +123,7 @@ impl Gui {
             mention_members: BTreeMap::new(),
             reaction_detail: None,
             expanded_thread: None,
+            message_copy: message_copy::Selection::default(),
             search_busy: false,
             search_seq: 0,
             search_results: Value::Null,
@@ -256,6 +263,10 @@ impl Gui {
         self.app.server_label.clear();
         self.app.search.clear();
         self.search.clear();
+        self.search_seq += 1;
+        self.search_results = Value::Null;
+        self.search_busy = false;
+        self.search_due = None;
         self.app.selection = 0;
         self.app.unread = false;
         self.app.mode = Mode::Browse;
@@ -263,6 +274,7 @@ impl Gui {
     }
     fn choose_chat(&mut self, chat: Conversation) {
         self.expanded_thread = None;
+        self.clear_message_selection();
         self.reaction_detail = None;
         self.app.mode = Mode::Browse;
         self.app.open(chat);
@@ -575,7 +587,7 @@ impl Gui {
     fn inbox_header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("Inbox");
-            if self.app.loading {
+            if self.app.loading && self.app.conversations.is_empty() {
                 ui.spinner();
             }
         });
@@ -592,7 +604,7 @@ impl Gui {
                     self.app.refresh_now();
                 }
                 self.account_filter(ui, compact);
-                if !self.message_search {
+                {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.spacing_mut().icon_width = if compact { 10. } else { 12. };
                         ui.spacing_mut().icon_width_inner = if compact { 7. } else { 8. };
@@ -631,66 +643,56 @@ impl Gui {
             .show(ctx, |ui| {
                 self.inbox_header(ui);
                 ui.add_space(10.);
-                ui.horizontal(|ui| {
-                    let compact = ui.available_width() < 295.;
-                    let size = if compact { 12. } else { 14. };
-                    if ui.selectable_label(!self.message_search, RichText::new("Conversations").size(size)).clicked() { self.message_search = false; }
-                    if ui.selectable_label(self.message_search, RichText::new("Message text").size(size)).clicked() { self.message_search = true; self.run_search(ctx); }
-                });
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.search)
-                        .hint_text(if self.message_search { "Search messages and email…" } else { "Search conversations…" })
+                        .hint_text("Search chats and messages…")
                         .desired_width(f32::INFINITY),
                 );
                 if self.search_focus {
                     search.request_focus();
                     self.search_focus = false;
                 }
-                if self.search.is_empty() && !self.app.search.is_empty() {
-                    self.app.search.clear();
-                    self.app.selection = 0;
-                    self.app.refresh(false);
+                let now = ui.input(|i| i.time);
+                if search.changed() {
+                    self.search_seq += 1;
+                    self.search_results = Value::Null;
+                    self.search_busy = !self.search.trim().is_empty();
+                    self.search_due = Some(now + if self.search.trim().is_empty() { 0.0 } else { 0.2 });
                 }
-                if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.message_search {
-                    self.app.search = self.search.clone();
-                    self.app.selection = 0;
-                    self.app.refresh(false);
+                if self.search_due.is_some_and(|due| now >= due) {
+                    self.search_due = None;
+                    if self.app.search != self.search {
+                        self.app.search = self.search.clone();
+                        self.app.selection = 0;
+                        self.app.refresh(false);
+                    }
+                    self.run_search(ctx);
+                } else if let Some(due) = self.search_due {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
                 }
-                if !self.search.is_empty() && (ui.small_button("Search").clicked() || (self.message_search && search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))) {
-                    if self.message_search { self.run_search(ctx); } else { self.app.search = self.search.clone(); self.app.refresh(false); }
-                }
-                if self.message_search {
-                    if self.search_busy { ui.spinner(); }
-                    ui.add(egui::Label::new(RichText::new("Search all saved messages and filenames, including compressed archives. Works offline.").small().color(p.muted)).wrap());
-                    let hits: Vec<_> = self.search_results["items"].as_array().into_iter().flatten()
-                        .filter_map(|hit| {
-                            let chat = serde_json::from_value::<Conversation>(hit["conversation"].clone()).ok()?;
-                            self.app.account_visible(&chat).then_some((hit.clone(), chat))
-                        }).collect();
-                    egui::ScrollArea::vertical().id_salt("search-results").show(ui, |ui| {
-                        if hits.is_empty() && !self.search_busy { ui.label("No results. Enter text and press Search."); }
-                        for (hit, chat) in hits {
-                            let text = hit["message"]["text"].as_str().unwrap_or("");
-                            let saved = if hit["archived"] == true { " · archive" } else { " · saved locally" };
-                            let label = format!("{} · {}{}\n{}", chat.title, source_label(&chat.source), saved, one_line(text).chars().take(130).collect::<String>());
-                            if ui.add_sized([ui.available_width(), 72.], egui::Button::new(label).wrap()).clicked() {
-                                self.choose_chat(chat);
-                                self.scroll_to = hit["message"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-                            }
-                        }
-                        if self.search_results["hasMore"] == true && !self.search_busy && ui.button("More results").clicked() { self.search_page(ctx, true); }
-                    });
-                    for error in self.search_results["errors"].as_array().into_iter().flatten() { ui.label(RichText::new(format!("{}: {}", error["source"].as_str().unwrap_or("Account"), error["error"].as_str().unwrap_or("Unavailable"))).small().color(p.muted)); }
-                    return;
-                }
+                let searching = !self.search.trim().is_empty();
+                let hits: Vec<_> = self.search_results["items"].as_array().into_iter().flatten()
+                    .filter_map(|hit| {
+                        let chat = serde_json::from_value::<Conversation>(hit["conversation"].clone()).ok()?;
+                        (self.app.account_visible(&chat)
+                            && (self.app.source == 0 || chat.source == crate::model::SOURCES[self.app.source].0))
+                            .then_some((hit.clone(), chat))
+                    }).collect();
                 ui.add_space(10.);
                 ui.separator();
-                let chats: Vec<Conversation> = self.app.visible().into_iter().cloned().collect();
+                let chats: Vec<Conversation> = if self.app.search == self.search {
+                    self.app.visible().into_iter().cloned().collect()
+                } else {
+                    Vec::new()
+                };
                 egui::ScrollArea::vertical()
                     .id_salt("inbox-scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if chats.is_empty() {
+                        if searching {
+                            ui.label(RichText::new("Chats").small().color(p.muted));
+                        }
+                        if chats.is_empty() && !searching {
                             ui.add_space(25.);
                             ui.label(
                                 RichText::new(if self.app.loading {
@@ -741,6 +743,37 @@ impl Gui {
                             && ui.add_enabled(!self.app.loading, egui::Button::new("Load more conversations")).clicked()
                         {
                             self.app.refresh(true);
+                        }
+                        if searching {
+                            if self.app.loading || self.app.search != self.search {
+                                ui.spinner();
+                            } else if chats.is_empty() {
+                                ui.label(RichText::new("No matching chats.").small().color(p.muted));
+                            }
+                            ui.add_space(10.);
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Messages").small().color(p.muted));
+                                if self.search_busy { ui.spinner(); }
+                            });
+                            if hits.is_empty() && !self.search_busy {
+                                ui.label(RichText::new("No matching messages.").small().color(p.muted));
+                            }
+                            for (hit, chat) in hits {
+                                let text = hit["message"]["text"].as_str().unwrap_or("");
+                                let saved = if hit["archived"] == true { " · archive" } else { " · saved locally" };
+                                let label = format!("{} · {}{}\n{}", chat.title, source_label(&chat.source), saved, one_line(text).chars().take(130).collect::<String>());
+                                if ui.add_sized([ui.available_width(), 72.], egui::Button::new(label).wrap()).clicked() {
+                                    self.choose_chat(chat);
+                                    self.scroll_to = hit["message"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                                }
+                            }
+                            if self.search_results["hasMore"] == true && !self.search_busy && ui.button("More results").clicked() {
+                                self.search_page(ctx, true);
+                            }
+                            for error in self.search_results["errors"].as_array().into_iter().flatten() {
+                                ui.label(RichText::new(format!("{}: {}", error["source"].as_str().unwrap_or("Account"), error["error"].as_str().unwrap_or("Unavailable"))).small().color(p.muted));
+                            }
                         }
                     });
             });
@@ -1177,6 +1210,7 @@ impl Gui {
             )
             .show(ctx, |ui| {
                 let Some(chat) = self.app.active.clone() else {
+                    self.clear_message_selection();
                     ui.vertical_centered(|ui| {
                         ui.add_space(ui.available_height() * 0.32);
                         self.show_logo(ui, 64., RichText::new("Chord").size(58.).color(p.accent));
@@ -1190,6 +1224,32 @@ impl Gui {
                     });
                     return;
                 };
+                if self.message_copy.chat != chat.id {
+                    self.clear_message_selection();
+                    self.message_copy.chat.clone_from(&chat.id);
+                }
+                let can_select = self.can_select_messages(ctx);
+                self.message_copy.shift_click = can_select
+                    && ctx.input(|i| {
+                        if i.pointer.primary_pressed() {
+                            i.events.iter().any(|event| {
+                                matches!(event, egui::Event::PointerButton {
+                            button: egui::PointerButton::Primary, pressed: true, modifiers, ..
+                        } if modifiers.matches_exact(egui::Modifiers::SHIFT))
+                            })
+                        } else {
+                            self.message_copy.shift_click
+                                && (i.pointer.primary_down() || i.pointer.primary_released())
+                        }
+                    });
+                self.message_copy.row_clicked = None;
+                let messages = self.app.messages.clone();
+                let group_threads = chat.source == "slack" && chat.thread_root_id.is_none();
+                let order = message_order(&messages, group_threads);
+                let mut copy = can_select
+                    && !self.message_copy.ids.is_empty()
+                    && !text_edit_has_focus(ctx)
+                    && consume_copy_key(ctx);
                 ui.horizontal(|ui| {
                     let photo = chat
                         .contact_ids
@@ -1264,6 +1324,28 @@ impl Gui {
                 }
                 ui.add_space(10.);
                 ui.separator();
+                ui.horizontal(|ui| {
+                    ui.set_min_height(ui.spacing().interact_size.y);
+                    if self.message_copy.ids.is_empty() {
+                        ui.label(
+                            RichText::new("Shift-click to select messages")
+                                .small()
+                                .color(p.muted),
+                        );
+                    } else {
+                        ui.label(format!("{} selected", self.message_copy.ids.len()));
+                        let busy = self.message_copy.busy();
+                        copy |= ui
+                            .add_enabled(can_select && !busy, egui::Button::new("Copy (C)"))
+                            .clicked();
+                        if busy {
+                            ui.spinner();
+                        }
+                        if ui.button("Clear (Esc)").clicked() {
+                            self.clear_message_selection();
+                        }
+                    }
+                });
                 egui::TopBottomPanel::bottom("composer")
                     .frame(
                         egui::Frame::new()
@@ -1286,12 +1368,35 @@ impl Gui {
                     self.unread_marker = Some(id.clone());
                     self.scroll_to = Some(id);
                 }
+                let ids: BTreeSet<_> = messages.iter().map(|m| m.id.as_str()).collect();
+                let visible: Vec<_> = order
+                    .iter()
+                    .copied()
+                    .filter(|&index| {
+                        let m = &messages[index];
+                        !group_threads
+                            || m.thread_root_id.as_ref().is_none_or(|root| {
+                                !ids.contains(root.as_str())
+                                    || self.expanded_thread.as_ref().is_some_and(
+                                        |(id, expanded)| id == &chat.id && expanded == root,
+                                    )
+                            })
+                    })
+                    .collect();
                 egui::ScrollArea::vertical()
                     .id_salt(("thread", &chat.id))
                     .auto_shrink([false, false])
                     .stick_to_bottom(self.scroll_to.is_none())
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        let height_id = ui.id().with("history-height");
+                        let previous_height = ui.data(|data| data.get_temp::<f32>(height_id));
+                        if !messages.is_empty()
+                            && let Some(height) = previous_height
+                        {
+                            ui.add_space((ui.available_height() - height).max(0.));
+                        }
+                        let history_top = ui.cursor().top();
                         if self.app.message_cursor.is_some()
                             && ui
                                 .add_enabled(
@@ -1306,19 +1411,9 @@ impl Gui {
                             ui.spinner();
                             ui.label("Loading conversation…");
                         }
-                        let messages = self.app.messages.clone();
                         let mut previous_day = String::new();
-                        let group_threads = chat.source == "slack" && chat.thread_root_id.is_none();
-                        for index in message_order(&messages, group_threads) {
+                        for &index in &visible {
                             let message = &messages[index];
-                            if group_threads
-                                && let Some(root) = &message.thread_root_id
-                                && messages.iter().any(|m| &m.id == root)
-                                && self.expanded_thread.as_ref()
-                                    != Some(&(chat.id.clone(), root.clone()))
-                            {
-                                continue;
-                            }
                             let day = day_label(&message.timestamp);
                             if day != previous_day {
                                 previous_day = day.clone();
@@ -1375,8 +1470,60 @@ impl Gui {
                             ui.label(RichText::new("No messages loaded yet.").color(p.muted));
                         }
                         ui.add_space(10.);
+                        let height = ui.min_rect().bottom() - history_top;
+                        if previous_height.is_none_or(|old| (height - old).abs() > 0.5) {
+                            ui.data_mut(|data| data.insert_temp(height_id, height));
+                            ui.ctx()
+                                .request_discard("align short conversations above the composer");
+                        }
                     });
+                if self
+                    .app
+                    .active
+                    .as_ref()
+                    .is_none_or(|active| active.id != chat.id)
+                {
+                    self.clear_message_selection();
+                    return;
+                }
+                if let Some(clicked) = self.message_copy.row_clicked.take() {
+                    if self.message_copy.busy() {
+                        self.app.notice = "Copy canceled".into();
+                    }
+                    let visible: Vec<_> =
+                        visible.iter().map(|&i| messages[i].id.as_str()).collect();
+                    self.message_copy.extend(&clicked, &visible);
+                    ctx.memory_mut(|memory| memory.stop_text_input());
+                    ctx.request_repaint();
+                }
+                if let Some(notice) = self.message_copy.poll(ctx) {
+                    self.app.notice = notice;
+                    ctx.request_repaint();
+                }
+                if copy
+                    && let Some(notice) =
+                        self.message_copy
+                            .copy(ctx, &chat, &messages, &order, self.app.api.as_ref())
+                {
+                    self.app.notice = notice;
+                    ctx.request_repaint();
+                }
             });
+    }
+    fn can_select_messages(&self, ctx: &egui::Context) -> bool {
+        matches!(self.app.mode, Mode::Browse | Mode::Compose)
+            && self.gallery.is_empty()
+            && self.video.is_none()
+            && self.reaction_target.is_none()
+            && self.reaction_detail.is_none()
+            && ctx.memory(|memory| memory.top_modal_layer().is_none())
+            && !egui::Popup::is_any_open(ctx)
+    }
+    fn clear_message_selection(&mut self) {
+        if self.message_copy.busy() {
+            self.app.notice = "Copy canceled".into();
+        }
+        self.message_copy.clear();
     }
     fn message(
         &mut self,
@@ -1417,10 +1564,16 @@ impl Gui {
                 0.
             };
         let background = ui.painter().add(egui::Shape::Noop);
+        let shift_click = self.message_copy.shift_click;
         let mut thread_clicked = false;
         let reaction_clicked = std::cell::Cell::new(false);
         let response = ui
             .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+                if shift_click {
+                    let opacity = ui.opacity();
+                    ui.disable();
+                    ui.set_opacity(opacity);
+                }
                 egui::Frame::new()
                     .corner_radius(12)
                     .inner_margin(12)
@@ -1740,22 +1893,31 @@ impl Gui {
             })
             .response;
         let hovered = ui.rect_contains_pointer(response.rect);
-        let show_actions = hovered
-            || egui::Popup::is_id_open(ui.ctx(), more_id)
-            || self
-                .reaction_target
-                .as_ref()
-                .is_some_and(|picker| picker.message.id == m.id);
+        if hovered && ui.input(|i| i.pointer.primary_pressed()) {
+            if shift_click {
+                self.message_copy.row_clicked = Some(m.id.clone());
+            } else if !self.message_copy.ids.is_empty() && self.can_select_messages(ui.ctx()) {
+                self.clear_message_selection();
+                ui.ctx().request_repaint();
+            }
+        }
+        let selected = self.message_copy.ids.contains(&m.id);
+        let show_actions = !shift_click
+            && (hovered
+                || egui::Popup::is_id_open(ui.ctx(), more_id)
+                || self
+                    .reaction_target
+                    .as_ref()
+                    .is_some_and(|picker| picker.message.id == m.id));
         let shortcut = if hovered
+            && !shift_click
             && matches!(self.app.mode, Mode::Browse | Mode::Compose)
             && self.gallery.is_empty()
             && self.video.is_none()
             && self.reaction_target.is_none()
             && self.reaction_detail.is_none()
             && !egui::Popup::is_any_open(ui.ctx())
-            && ui
-                .memory(|memory| memory.focused())
-                .is_none_or(|id| egui::TextEdit::load_state(ui.ctx(), id).is_none())
+            && !text_edit_has_focus(ui.ctx())
         {
             message_shortcut(ui, can_reply, can_edit)
         } else {
@@ -1773,13 +1935,23 @@ impl Gui {
             egui::Shape::rect_filled(
                 response.rect,
                 12.,
-                if show_actions {
+                if selected {
+                    fill.lerp_to_gamma(p.accent, 0.23)
+                } else if show_actions {
                     fill.lerp_to_gamma(p.raised, 0.55)
                 } else {
                     fill
                 },
             ),
         );
+        if selected {
+            ui.painter().rect_stroke(
+                response.rect,
+                12.,
+                egui::Stroke::new(1.0, p.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
         let right = response.rect.right().min(ui.clip_rect().right()) - 10.;
         let toolbar_rect = egui::Rect::from_min_size(
             egui::pos2(right - toolbar_width, response.rect.top() + 6.),
@@ -1882,6 +2054,7 @@ impl Gui {
                 });
         }
         if has_thread
+            && !shift_click
             && !reaction_clicked.get()
             && (response.clicked() || thread_clicked)
             && !response.double_clicked()
@@ -1894,7 +2067,7 @@ impl Gui {
                 self.app.load_inline_thread(&m.id);
             }
         }
-        if synced && chat.can_react {
+        if !shift_click && synced && chat.can_react {
             let activation_pos = ui.input(|input| {
                 input.pointer.interact_pos().filter(|pos| {
                     response.rect.contains(*pos)
@@ -2159,7 +2332,7 @@ impl Gui {
         tokio::spawn(async move {
             let result = async {
                 let page = api.get(&path).await?;
-                anyhow::Ok(serde_json::from_value(page["items"].clone())?)
+                anyhow::Ok(serde_json::from_value::<DiscordCatalog>(page)?)
             }
             .await
             .map_err(|err| err.to_string());
@@ -2713,6 +2886,26 @@ impl Gui {
                 },
             });
         }
+        if chat.source == "discord"
+            && let Some(roles) = chat
+                .server_id
+                .as_ref()
+                .and_then(|id| self.discord_roles.get(id))
+        {
+            for role in roles {
+                let normalized = role.to_lowercase();
+                if normalized.contains(query) {
+                    suggestions.push(ComposerSuggestion {
+                        name: role.clone(),
+                        insert: format!("@{role}"),
+                        image: None,
+                        user_id: None,
+                        uses: 0,
+                        keywords: normalized,
+                    });
+                }
+            }
+        }
         suggestions.sort_by(|a, b| {
             (!a.keywords.starts_with(query), &a.keywords, &a.name).cmp(&(
                 !b.keywords.starts_with(query),
@@ -2777,6 +2970,7 @@ impl Gui {
         }
 
         let suggestions = if is_mention {
+            self.load_discord_emoji(chat, ui.ctx());
             self.load_composer_room(chat, ui.ctx());
             self.mention_suggestions(chat, &query)
         } else {
@@ -2951,7 +3145,7 @@ impl Gui {
                     } else if let Some(image) = emoji::icon(ui, &item.insert, 19.) {
                         image.paint_at(ui, icon);
                     }
-                    let label = if item.user_id.is_some() {
+                    let label = if is_mention {
                         ui.painter().text(
                             icon.center(),
                             egui::Align2::CENTER_CENTER,
@@ -2959,7 +3153,11 @@ impl Gui {
                             egui::FontId::proportional(14.),
                             p.blue,
                         );
-                        format!("@{}", item.name)
+                        if item.user_id.is_some() {
+                            format!("@{}", item.name)
+                        } else {
+                            format!("@{} · Role", item.name)
+                        }
                     } else {
                         format!(":{}:", item.name)
                     };
@@ -3001,6 +3199,7 @@ impl Gui {
                 )));
             edit.state.clone().store(ui.ctx(), edit.response.id);
             edit.response.request_focus();
+            ui.ctx().request_repaint();
             self.app.mode = Mode::Compose;
             store(ComposerCompletionMenu::default());
         } else {
@@ -3084,18 +3283,35 @@ impl Gui {
             .inner_margin(12)
             .show(ui, |ui| {
                 let before = self.app.editor.text.clone();
+                let mentions: Vec<_> = self
+                    .app
+                    .editor
+                    .resolved_mentions()
+                    .map(|(range, _)| range)
+                    .collect();
                 let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
                     let mut job = egui::text::LayoutJob::default();
                     job.wrap.max_width = width;
-                    emoji::append(
-                        &mut job,
-                        text.as_str(),
-                        egui::TextFormat {
-                            font_id: egui::TextStyle::Body.resolve(ui.style()),
-                            color: ui.visuals().text_color(),
-                            ..Default::default()
-                        },
-                    );
+                    let format = egui::TextFormat {
+                        font_id: egui::TextStyle::Body.resolve(ui.style()),
+                        color: ui.visuals().text_color(),
+                        ..Default::default()
+                    };
+                    let text = text.as_str();
+                    let mut offset = 0;
+                    if text == before && !mentions.is_empty() {
+                        let mention_format = egui::TextFormat {
+                            color: p.blue,
+                            background: p.raised,
+                            ..format.clone()
+                        };
+                        for range in &mentions {
+                            emoji::append(&mut job, &text[offset..range.start], format.clone());
+                            emoji::append(&mut job, &text[range.clone()], mention_format.clone());
+                            offset = range.end;
+                        }
+                    }
+                    emoji::append(&mut job, &text[offset..], format);
                     ui.fonts_mut(|fonts| fonts.layout_job(job))
                 };
                 let id = composer_id(chat);
@@ -3151,6 +3367,9 @@ impl Gui {
                     .inner;
                 emoji::paint_clipped(ui, &edit.galley, edit.galley_pos, edit.text_clip_rect);
                 self.app.editor.reconcile_mentions(&before);
+                if before != self.app.editor.text && !mentions.is_empty() {
+                    ui.ctx().request_repaint();
+                }
                 if enabled && matches!(chat.kind.as_str(), "chat" | "phone" | "email") {
                     self.complete_composer(ui, chat, &mut edit, menu, action, p);
                 }
@@ -3166,12 +3385,33 @@ impl Gui {
                     if chat.kind == "chat"
                         && ui
                             .add_enabled(
-                                !self.file_busy,
+                                enabled && !self.app.uploading_attachment,
                                 egui::Button::new("＋ Attach").frame(false),
                             )
                             .clicked()
                     {
                         self.pick_file(ui.ctx());
+                    }
+                    let paste_image = enabled
+                        && !self.app.uploading_attachment
+                        && chat.kind == "chat"
+                        && self.app.edit_message.is_none()
+                        && self.app.mode != Mode::Confirm
+                        && self.app.pending_attachment.is_none();
+                    if chat.kind == "chat"
+                        && ui
+                            .add_enabled(paste_image, egui::Button::new("Paste image").frame(false))
+                            .on_hover_text("Paste an image from the clipboard (Alt + V)")
+                            .clicked()
+                    {
+                        self.paste_image();
+                    } else if paste_image
+                        && response.has_focus()
+                        && ui.input_mut(|input| {
+                            input.consume_key(egui::Modifiers::ALT, egui::Key::V)
+                        })
+                    {
+                        self.paste_image();
                     }
                     ui.label(
                         RichText::new("Shift + Enter for a new line")
@@ -3180,6 +3420,7 @@ impl Gui {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let can_send = enabled
+                            && !self.app.uploading_attachment
                             && (!self.app.editor.text.trim().is_empty()
                                 || self.app.pending_attachment.is_some())
                             && self.app.mode != Mode::Confirm;
@@ -3213,6 +3454,50 @@ impl Gui {
                 }
             });
     }
+    fn paste_image(&mut self) {
+        self.app.notice = "Reading image from clipboard…".into();
+        self.app.upload_attachment("clipboard.png".into(), async {
+            tokio::task::spawn_blocking(|| {
+                use image::ImageEncoder;
+                let mut clipboard = arboard::Clipboard::new()?;
+                let data = clipboard
+                    .get_image()
+                    .map_err(|error| anyhow::anyhow!("Could not paste image: {error}"))?;
+                anyhow::ensure!(
+                    data.width.saturating_mul(data.height) <= 64_000_000,
+                    "Image exceeds 64 megapixels"
+                );
+                let mut png = Vec::new();
+                image::codecs::png::PngEncoder::new(&mut png).write_image(
+                    &data.bytes,
+                    data.width.try_into()?,
+                    data.height.try_into()?,
+                    image::ExtendedColorType::Rgba8,
+                )?;
+                Ok(png)
+            })
+            .await?
+        });
+    }
+
+    fn copy_image(&mut self, target: &Target) -> anyhow::Result<()> {
+        let Some(Entry::Ready { data, .. }) = self.media.cache.get(&target.key()) else {
+            anyhow::bail!("Image is still loading");
+        };
+        let pixels = image::load_from_memory(&data.bytes)?.into_rgba8();
+        if self.image_clipboard.is_none() {
+            self.image_clipboard = Some(arboard::Clipboard::new()?);
+        }
+        if let Some(clipboard) = &mut self.image_clipboard {
+            clipboard.set_image(arboard::ImageData {
+                width: pixels.width() as usize,
+                height: pixels.height() as usize,
+                bytes: std::borrow::Cow::Owned(pixels.into_raw()),
+            })?;
+        }
+        Ok(())
+    }
+
     fn pick_file(&mut self, ctx: &egui::Context) {
         self.file_busy = true;
         let tx = self.media.tx.clone();
@@ -3838,6 +4123,12 @@ impl Gui {
                         {
                             self.media.save_original(&target, ctx);
                         }
+                        if ui.button("Copy image").clicked() {
+                            self.app.notice = match self.copy_image(&target) {
+                                Ok(()) => "Image copied to clipboard".into(),
+                                Err(error) => format!("Could not copy image: {error}"),
+                            };
+                        }
                     });
                 });
                 if self.gallery.len() > 1 {
@@ -3888,6 +4179,14 @@ impl Gui {
         }
     }
     fn handle_escape(&mut self, ctx: &egui::Context) {
+        if !self.message_copy.ids.is_empty()
+            && self.can_select_messages(ctx)
+            && !text_edit_has_focus(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.clear_message_selection();
+            return;
+        }
         if !std::mem::take(&mut self.composer_completion_open)
             && self.gallery.is_empty()
             && self.video.is_none()
@@ -3913,10 +4212,11 @@ impl eframe::App for Gui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.reaction_picker(ctx);
         self.show_reaction_detail(ctx);
+        self.app.background = !ctx.input(|i| i.focused);
         self.app.poll();
         self.observe_reaction_usage();
         self.handle_escape(ctx);
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
             self.search_focus = true;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R)) {
@@ -3941,7 +4241,13 @@ impl eframe::App for Gui {
                     }
                 }
                 Event::DiscordEmojis(guild_id, result) => {
-                    self.discord_emoji.insert(guild_id, Some(result));
+                    self.discord_emoji.insert(
+                        guild_id.clone(),
+                        Some(result.map(|catalog| {
+                            self.discord_roles.insert(guild_id, catalog.roles);
+                            catalog.items
+                        })),
+                    );
                 }
                 Event::DiscordReaction(chat_id, message_id, result) => match result {
                     Ok(key) => self.app.queue_reaction(&chat_id, &message_id, &key, true),
@@ -4179,6 +4485,24 @@ fn valid_mention_id(id: &str) -> bool {
 
 fn composer_id(chat: &Conversation) -> egui::Id {
     egui::Id::new(("message-composer", &chat.id))
+}
+
+fn text_edit_has_focus(ctx: &egui::Context) -> bool {
+    ctx.memory(|memory| memory.focused())
+        .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
+}
+
+fn consume_copy_key(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|input| {
+        let pressed = input.events.iter().any(|event| matches!(event, egui::Event::Key {
+            key: egui::Key::C, pressed: true, repeat: false, modifiers, ..
+        } if modifiers.is_none() || modifiers.matches_exact(egui::Modifiers::SHIFT)));
+        if pressed {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::C);
+            input.events.retain(|event| !matches!(event, egui::Event::Text(text) if matches!(text.as_str(), "c" | "C")));
+        }
+        pressed
+    })
 }
 
 fn message_shortcut(ui: &egui::Ui, can_reply: bool, can_edit: bool) -> Option<egui::Key> {
@@ -4543,6 +4867,9 @@ fn initials(name: &str) -> String {
 // Mac, so a packaged app must store settings under its per-user Application Support folder.
 // Other platforms and source checkouts keep using private/ui.json next to the source.
 fn settings_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CHORD_UI_SETTINGS") {
+        return PathBuf::from(path);
+    }
     if cfg!(all(target_os = "macos", not(test)))
         && let Some(home) = std::env::var_os("HOME")
     {
@@ -4667,6 +4994,28 @@ mod tests {
         let reloaded = Gui::with_settings_path(App::new(None, true), &ctx, path.clone());
         assert!(reloaded.app.hidden_accounts.contains("slack"));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unified_search_shows_chats_before_message_hits() {
+        let ctx = egui::Context::default();
+        let mut gui = Gui::new(App::new(None, true), &ctx);
+        let mut chat = gui.app.conversations[0].clone();
+        chat.title = "Search target".into();
+        gui.app.conversations = vec![chat.clone()];
+        gui.search = "target".into();
+        gui.app.search = gui.search.clone();
+        gui.search_results = json!({"items":[{"conversation":chat,"message":{"text":"matching body"}}]});
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 700.))),
+            ..Default::default()
+        }, |ctx| gui.inbox(ctx, gui.theme.palette(ctx.theme())));
+        let position = |label: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos.y),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing {label}"));
+        assert!(position("Chats") < position("Messages"));
+        assert_eq!(gui.app.visible()[0].title, "Search target");
     }
 
     #[test]
@@ -5087,6 +5436,54 @@ mod tests {
             });
         }
     }
+    #[test]
+    fn consecutive_short_messages_use_content_height() {
+        let ctx = egui::Context::default();
+        let mut gui = Gui::new(App::new(None, true), &ctx);
+        gui.app.messages = ["Sounds good!", "Thanks!"]
+            .into_iter()
+            .map(|text| Message {
+                id: text.into(),
+                text: text.into(),
+                sender_name: "Sam".into(),
+                timestamp: "2026-11-11T10:00:00Z".into(),
+                ..Default::default()
+            })
+            .collect();
+        for height in [500., 900.] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000., height),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| gui.thread(ctx, gui.theme.palette(ctx.theme())),
+            );
+            let y = |body: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == body => Some(text.pos.y),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("message missing at height {height}: {body}"))
+            };
+            let composer_gap = y("Write a message…") - y("Thanks!");
+            assert!(
+                (0.0..110.0).contains(&composer_gap),
+                "gap before composer was {composer_gap}"
+            );
+            let gap = y("Thanks!") - y("Sounds good!");
+            assert!(
+                (30.0..120.0).contains(&gap),
+                "short message spacing was {gap}"
+            );
+        }
+    }
+
     #[test]
     fn unread_opening_scrolls_to_the_divider_instead_of_sticking_to_latest() {
         let ctx = egui::Context::default();
@@ -5602,6 +5999,7 @@ mod tests {
             (":archived", egui::Key::Tab, ":archived: "),
             ("@vict", egui::Key::Tab, "@Victoria "),
             ("@vicky", egui::Key::Tab, "@Victoria "),
+            ("@push", egui::Key::Tab, "@Pusher "),
         ] {
             let ctx = egui::Context::default();
             let mut gui = Gui::new(App::new(None, true), &ctx);
@@ -5629,6 +6027,8 @@ mod tests {
                     thumbnail: false,
                 }],
             );
+            gui.discord_roles
+                .insert("guild".into(), vec!["Pusher".into()]);
             gui.discord_emoji.insert(
                 "guild".into(),
                 Some(Ok(vec![DiscordEmoji {
@@ -5638,7 +6038,7 @@ mod tests {
                 }])),
             );
             let run = |gui: &mut Gui, events, focus| {
-                let _ = ctx.run(
+                ctx.run(
                     egui::RawInput {
                         events,
                         ..Default::default()
@@ -5652,7 +6052,7 @@ mod tests {
                             gui.composer(ui, &chat, gui.theme.palette(ctx.theme()));
                         });
                     },
-                );
+                )
             };
             run(&mut gui, vec![], true);
             run(&mut gui, vec![egui::Event::Text(query.into())], false);
@@ -5670,6 +6070,40 @@ mod tests {
             );
             assert_eq!(gui.app.editor.text, expected);
             assert!(!gui.composer_completion_open);
+            if let Some(mention) = expected
+                .strip_suffix(' ')
+                .filter(|text| *text == "@Victoria")
+            {
+                fn highlighted(shape: &egui::Shape, mention: &str, palette: Palette) -> bool {
+                    match shape {
+                        egui::Shape::Text(text) => {
+                            let job = &text.galley.job;
+                            job.text.starts_with(mention)
+                                && job
+                                    .sections
+                                    .iter()
+                                    .filter(|section| {
+                                        section.format.color == palette.blue
+                                            && section.format.background == palette.raised
+                                    })
+                                    .map(|section| section.byte_range.len())
+                                    .sum::<usize>()
+                                    == mention.len()
+                        }
+                        egui::Shape::Vec(shapes) => shapes
+                            .iter()
+                            .any(|shape| highlighted(shape, mention, palette)),
+                        _ => false,
+                    }
+                }
+                let palette = gui.theme.palette(ctx.theme());
+                let output = run(&mut gui, vec![], false);
+                assert!(output.shapes.iter().any(|shape| highlighted(
+                    &shape.shape,
+                    mention,
+                    palette
+                )));
+            }
         }
     }
 

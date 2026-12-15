@@ -280,6 +280,7 @@ impl Theme {
             ..Default::default()
         };
         let visuals = &mut style.visuals;
+        visuals.text_cursor.blink = false;
         visuals.override_text_color = Some(p.text);
         visuals.panel_fill = p.bg;
         visuals.window_fill = p.panel;

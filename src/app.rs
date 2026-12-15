@@ -112,31 +112,32 @@ impl Editor {
         self.text.replace_range(range, replacement);
     }
 
+    pub(crate) fn resolved_mentions(&self) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+        self.mentions.iter().filter_map(|mention| {
+            let range = &mention.range;
+            let label = self.text.get(range.clone())?;
+            let joined_to_word =
+                self.text[range.end..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
+            (label.starts_with('@') && !joined_to_word)
+                .then(|| (range.clone(), mention.user_id.as_str()))
+        })
+    }
+
     fn mention_payload(&self) -> Option<(String, BTreeSet<&str>)> {
         let mut users = BTreeSet::new();
         let mut html = String::new();
         let mut cursor = 0;
-        for mention in &self.mentions {
-            let range = &mention.range;
-            let Some(label) = self
-                .text
-                .get(range.clone())
-                .filter(|label| label.starts_with('@'))
-            else {
-                continue;
-            };
-            if range.start < cursor
-                || self.text[range.end..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
-            {
+        for (range, user_id) in self.resolved_mentions() {
+            if range.start < cursor {
                 continue;
             }
             append_html(&mut html, &self.text[cursor..range.start]);
             html.push_str("<a href=\"https://matrix.to/#/");
-            html.push_str(&urlencoding::encode(&mention.user_id));
+            html.push_str(&urlencoding::encode(user_id));
             html.push_str("\">");
-            append_html(&mut html, label);
+            append_html(&mut html, &self.text[range.clone()]);
             html.push_str("</a>");
-            users.insert(mention.user_id.as_str());
+            users.insert(user_id);
             cursor = range.end;
         }
         append_html(&mut html, &self.text[cursor..]);
@@ -325,6 +326,7 @@ pub struct App {
     pending_reactions: Vec<PendingReaction>,
     outgoing: Vec<Outgoing>,
     pub native_ui: bool,
+    pub background: bool,
     pub images: crate::images::Images,
     pub api: Option<Api>,
     pub demo: bool,
@@ -342,6 +344,7 @@ pub struct App {
     pub search: String,
     pub reply: Option<Message>,
     pub pending_attachment: Option<Value>,
+    pub(crate) uploading_attachment: bool,
     pub edit_message: Option<String>,
     pub reaction: usize,
     pub notice: String,
@@ -410,7 +413,10 @@ pub struct ResponseSender {
 }
 
 impl ResponseSender {
-    pub fn send(&self, response: Response) -> Result<(), tokio::sync::mpsc::error::SendError<Response>> {
+    pub fn send(
+        &self,
+        response: Response,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<Response>> {
         self.channel.send(response)?;
         if let Some(ctx) = self.repaint.get() {
             ctx.request_repaint();
@@ -445,6 +451,7 @@ impl App {
             pending_reactions: Vec::new(),
             outgoing: Vec::new(),
             native_ui: false,
+            background: false,
             images: crate::images::Images::default(),
             api,
             demo,
@@ -462,6 +469,7 @@ impl App {
             search: String::new(),
             reply: None,
             pending_attachment: None,
+            uploading_attachment: false,
             edit_message: None,
             reaction: 0,
             notice: "Connecting to your local accounts…".into(),
@@ -528,6 +536,7 @@ impl App {
             app.message_selection = 2
         } else {
             app.refresh(false);
+            app.fetch_contacts();
             app.load_status();
             app.load_connections()
         }
@@ -560,12 +569,18 @@ impl App {
     }
 
     pub fn visible(&self) -> Vec<&Conversation> {
+        let demo_query = self.search.trim().to_lowercase();
         let mut chats: Vec<&Conversation> = self
             .conversations
             .iter()
             .filter(|c| {
                 self.account_visible(c)
                     && (self.source == 0 || c.source == SOURCES[self.source].0)
+                    && (!self.demo || demo_query.is_empty() || {
+                        let title = c.title.to_lowercase();
+                        let mut chars = title.chars();
+                        demo_query.chars().all(|q| chars.any(|c| c == q))
+                    })
                     && (!self.unread || c.unread)
                     && (self.show_unimportant
                         || (c.local_priority != "unimportant"
@@ -985,6 +1000,27 @@ impl App {
             self.message_cache.remove(&oldest);
         }
     }
+    fn show_preview_message(&mut self, chat: &Conversation) {
+        let Some(message) = chat.preview_message.as_ref() else {
+            return;
+        };
+        if chat.thread_root_id.is_some()
+            || message.id.is_empty()
+            || self.messages.iter().any(|m| m.id == message.id)
+        {
+            return;
+        }
+        let follow = self.message_selection + 1 >= self.messages.len();
+        let index = self
+            .messages
+            .partition_point(|m| m.timestamp <= message.timestamp);
+        self.messages.insert(index, message.clone());
+        if follow {
+            self.message_selection = self.messages.len() - 1;
+        } else if index <= self.message_selection {
+            self.message_selection += 1;
+        }
+    }
     pub fn open(&mut self, c: Conversation) {
         self.first_unread = None;
         self.opening_unread = c
@@ -1019,7 +1055,7 @@ impl App {
         self.pending_attachment = draft.attachment;
         self.pending_read =
             (c.kind != "archive" && c.thread_root_id.is_none()).then(|| c.id.clone());
-        self.active = Some(c);
+        self.active = Some(c.clone());
         if self.pending_read.is_some() {
             let id = self.pending_read.clone().unwrap();
             self.optimistic_read(&id, true);
@@ -1034,6 +1070,7 @@ impl App {
             self.message_selection = cached.selection;
             self.notice = "Showing saved messages. Updating…".into();
         }
+        self.show_preview_message(&c);
         self.reconcile_outgoing();
         self.overlay_reactions();
         self.scroll = 0;
@@ -1089,11 +1126,7 @@ impl App {
             .parent_conversation_id
             .clone()
             .unwrap_or_else(|| chat.id.clone());
-        chat.id = format!(
-            "matrix-thread:{}:{}",
-            urlencoding::encode(&chat.remote_id),
-            urlencoding::encode(&root)
-        );
+        chat.id = Api::matrix_thread(&chat.remote_id, &root);
         chat.thread_root_id = Some(root);
         chat.parent_conversation_id = Some(parent);
         self.open(chat);
@@ -1103,11 +1136,7 @@ impl App {
             return;
         };
         let Some(api) = self.api.clone() else { return };
-        let id = format!(
-            "matrix-thread:{}:{}",
-            urlencoding::encode(&chat.remote_id),
-            urlencoding::encode(root)
-        );
+        let id = Api::matrix_thread(&chat.remote_id, root);
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let response = api.fresh().messages(&id, None).await;
@@ -1800,18 +1829,22 @@ impl App {
 
     fn refresh_deadlines(&self) -> [Option<Instant>; 4] {
         let browsing = self.native_ui || self.mode == Mode::Browse;
-        let message_delay = if self.active.as_ref().is_some_and(|c| c.kind == "email") {
+        let message_delay = if self.background || self.active.as_ref().is_some_and(|c| c.kind == "email") {
             30
         } else {
             5
         };
         [
-            (!self.demo).then(|| self.last_connection_refresh + Duration::from_secs(30)),
+            (!self.demo).then(|| {
+                self.last_connection_refresh + Duration::from_secs(if self.background { 300 } else { 30 })
+            }),
             (!self.demo && browsing && !self.loading)
                 .then(|| self.last_refresh + Duration::from_secs(30)),
             (!self.demo && browsing && !self.message_loading && self.active.is_some())
                 .then(|| self.last_message_refresh + Duration::from_secs(message_delay)),
-            (self.mode == Mode::Login && self.login["type"] == "display_and_wait" && !self.login_busy)
+            (self.mode == Mode::Login
+                && self.login["type"] == "display_and_wait"
+                && !self.login_busy)
                 .then(|| self.last_login_poll + Duration::from_secs(1)),
         ]
     }
@@ -1828,6 +1861,10 @@ impl App {
     }
 
     pub fn poll(&mut self) {
+        self.poll_with(None);
+    }
+
+    pub fn poll_with(&mut self, mut first: Option<Response>) {
         if !self.native_ui
             && matches!(self.mode, Mode::Browse | Mode::Image)
             && self.focus == Focus::Messages
@@ -1835,7 +1872,7 @@ impl App {
             self.load_image();
         }
         for _ in 0..32 {
-            let Ok(event) = self.rx.try_recv() else {
+            let Some(event) = first.take().or_else(|| self.rx.try_recv().ok()) else {
                 break;
             };
             if matches!(&event, Response::Operation(label, _) if label == "send") {
@@ -1906,6 +1943,7 @@ impl App {
                     self.pump_reactions();
                 }
                 Response::Uploaded(id, r) => {
+                    self.uploading_attachment = false;
                     if self.active.as_ref().is_none_or(|c| c.id != id) {
                         match r {
                             Ok(v) => {
@@ -1969,6 +2007,14 @@ impl App {
                                             } else {
                                                 c.unread = !state.read;
                                             }
+                                        }
+                                    }
+                                    if let Some(chat) = data.items.iter().find(|c| {
+                                        self.active.as_ref().is_some_and(|a| a.id == c.id)
+                                    }) {
+                                        self.show_preview_message(chat);
+                                        if let Some(active) = &mut self.active {
+                                            active.preview_message = chat.preview_message.clone();
                                         }
                                     }
                                     let selected = self.selected().map(|c| c.id);
@@ -2077,6 +2123,20 @@ impl App {
                                     m.extend(self.messages.clone());
                                     let mut seen = std::collections::HashSet::new();
                                     m.retain(|m| seen.insert(m.id.clone()));
+                                }
+                                // An inbox update can arrive while the first history request is in flight.
+                                if !older
+                                    && !preserve
+                                    && let Some(preview) = self
+                                        .active
+                                        .as_ref()
+                                        .filter(|c| c.thread_root_id.is_none())
+                                        .and_then(|c| c.preview_message.as_ref())
+                                    && !m.iter().any(|message| message.id == preview.id)
+                                    && m.last()
+                                        .is_none_or(|last| preview.timestamp >= last.timestamp)
+                                {
+                                    m.push(preview.clone());
                                 }
                                 m.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
                                 self.messages = m;
@@ -2663,26 +2723,42 @@ impl App {
         }
     }
     pub fn upload(&mut self, path: std::path::PathBuf) {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("attachment")
+            .to_owned();
+        self.upload_attachment(name, async move { Ok(tokio::fs::read(path).await?) });
+    }
+
+    pub(crate) fn upload_attachment(
+        &mut self,
+        name: String,
+        load: impl std::future::Future<Output = anyhow::Result<Vec<u8>>> + Send + 'static,
+    ) {
+        if self.uploading_attachment {
+            return;
+        }
         self.mode = Mode::Compose;
         let Some(chat) = self.active.as_ref().map(|c| c.id.clone()) else {
             return;
         };
         if let Some(api) = self.api.clone() {
+            self.uploading_attachment = true;
             let tx = self.tx.clone();
             tokio::spawn(async move {
                 let r = async {
-                    let bytes = tokio::fs::read(&path).await?;
-                    if bytes.len() > 20 * 1024 * 1024 {
+                    let bytes = load.await?;
+                    if bytes.len() > crate::images::MAX_BYTES {
                         anyhow::bail!("Attachments must be 20 MB or smaller")
                     }
                     let content = base64_encode(&bytes);
-                    let name = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("attachment");
+                    let mime_type = image::guess_format(&bytes)
+                        .map(|format| format.to_mime_type())
+                        .unwrap_or("application/octet-stream");
                     api.post(
                         "/api/v1/assets/upload/base64",
-                        json!({"content":content,"fileName":name,"mimeType": image::guess_format(&bytes).map(|f| f.to_mime_type()).unwrap_or("application/octet-stream")}),
+                        json!({"content":content,"fileName":name,"mimeType":mime_type}),
                     )
                     .await
                 }
@@ -2717,6 +2793,26 @@ fn base64_encode(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn focus_restores_chat_and_connection_deadlines() {
+        let mut app = App::new(None, true);
+        assert!(app.next_refresh_in().is_none());
+        app.active = Some(app.visible()[0].clone());
+        app.active.as_mut().unwrap().kind = "chat".into();
+        app.demo = false;
+        app.native_ui = true;
+        app.background = true;
+        app.last_message_refresh = Instant::now() - Duration::from_secs(10);
+        app.last_connection_refresh = Instant::now() - Duration::from_secs(40);
+        let [connections, _, messages, _] = app.refresh_deadlines();
+        assert!(connections.unwrap() > Instant::now());
+        assert!(messages.unwrap() > Instant::now());
+        app.background = false;
+        let [connections, _, messages, _] = app.refresh_deadlines();
+        assert!(connections.unwrap() <= Instant::now());
+        assert!(messages.unwrap() <= Instant::now());
+    }
+
     #[test]
     fn pinned_chats_lead_their_tab_in_dragged_order_and_unpin_back_to_recency() {
         let mut app = App::new(None, true);
@@ -3098,6 +3194,40 @@ mod tests {
         assert!(app.messages.iter().any(
             |message| message.id == token && message.send_status.as_deref() == Some("Sending…")
         ));
+    }
+
+    #[test]
+    fn preview_is_visible_on_open_and_replaced_by_history() {
+        let mut app = App::new(None, false);
+        let chat = Conversation {
+            id: "room".into(),
+            preview_message: Some(Message {
+                id: "$latest".into(),
+                text: "Preview".into(),
+                timestamp: "2026-12-05T12:00:00Z".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        app.open(chat);
+        assert_eq!(app.messages[0].text, "Preview");
+        for items in [
+            json!([{"id":"older"}]),
+            json!([{"id":"$latest","text":"Full message","timestamp":"2026-12-05T12:00:00Z"}]),
+        ] {
+            app.tx
+                .send(Response::Messages(
+                    "room".into(),
+                    app.message_request_seq,
+                    Ok(json!({"items":items})),
+                    false,
+                    true,
+                ))
+                .unwrap();
+            app.poll();
+            assert_eq!(app.messages.len(), 2);
+        }
+        assert_eq!(app.messages[1].text, "Full message");
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod ui;
 
 use anyhow::Result;
 use clap::Parser;
+use futures_util::StreamExt;
 use crossterm::{
     event::{
         self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
@@ -134,18 +135,24 @@ async fn main() -> Result<()> {
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )?;
     crossterm::style::force_color_output(true);
+    let mut input = event::EventStream::new();
+    let mut response = None;
     loop {
-        app.poll();
+        app.poll_with(response.take());
         terminal.draw(|f| ui::render(f, &app))?;
         if app.quit {
             break;
         }
-        if event::poll(Duration::from_millis(40))? {
-            match event::read()? {
-                Event::Key(k) if k.kind == KeyEventKind::Press => app.key(k),
-                Event::Paste(s) => app.paste(&s),
+        let delay = app.next_refresh_in();
+        tokio::select! {
+            event = input.next() => match event.transpose()? {
+                Some(Event::Key(k)) if k.kind == KeyEventKind::Press => app.key(k),
+                Some(Event::Paste(s)) => app.paste(&s),
+                None => break,
                 _ => {}
-            }
+            },
+            message = app.rx.recv() => response = message,
+            _ = tokio::time::sleep(delay.unwrap_or_default()), if delay.is_some() => {}
         }
     }
     Ok(())

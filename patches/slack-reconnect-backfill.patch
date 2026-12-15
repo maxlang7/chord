@@ -1,0 +1,194 @@
+--- a/pkg/connector/client.go
++++ b/pkg/connector/client.go
+@@ -120,6 +120,7 @@
+ 	Ghost      *bridgev2.Ghost
+ 
+ 	stopSocketMode  context.CancelFunc
++	stopChannelSync atomic.Pointer[context.CancelFunc]
+ 	stopResyncQueue atomic.Pointer[context.CancelFunc]
+ 	userResyncQueue chan *bridgev2.Ghost
+ 	initialConnect  time.Time
+@@ -227,21 +228,82 @@
+ 	}
+ 	s.Ghost = ghost
+ 	if s.IsRealUser {
+-		go s.consumeRTMEvents()
++		syncContext, cancel := context.WithCancel(context.WithoutCancel(ctx))
++		if previous := s.stopChannelSync.Swap(&cancel); previous != nil {
++			(*previous)()
++		}
++		catchup := make(chan struct{}, 1)
++		go s.runChannelSync(syncContext, s.Client, catchup)
++		go s.consumeRTMEvents(s.RTM, catchup)
+ 		go s.RTM.ManageConnection()
+ 		go s.resyncUsers()
+ 	} else {
+ 		go s.consumeSocketModeEvents()
+ 		go s.runSocketMode(ctx)
++		go s.syncChannels(ctx, s.Client)
+ 	}
+ 	go s.SyncEmojis(ctx)
+-	go s.SyncChannels(ctx)
+ 	return nil
+ }
+ 
+-func (s *SlackClient) consumeRTMEvents() {
+-	for evt := range s.RTM.IncomingEvents {
++func (s *SlackClient) consumeRTMEvents(rtm *slack.RTM, catchup chan<- struct{}) {
++	reconnecting := false
++	for evt := range rtm.IncomingEvents {
+ 		s.HandleSlackEvent(evt.Data)
++		switch data := evt.Data.(type) {
++		case *slack.ConnectedEvent:
++			reconnecting = data.ConnectionCount > 0
++		case *slack.HelloEvent:
++			if reconnecting {
++				select {
++				case catchup <- struct{}{}:
++				default:
++					// A pending check also covers this reconnect.
++				}
++				reconnecting = false
++			}
++		}
++	}
++}
++
++// Check history after reconnects and periodically in case the socket stays
++// open but a live message never arrives.
++func (s *SlackClient) runChannelSync(ctx context.Context, client *slack.Client, catchup <-chan struct{}) {
++	s.syncChannels(ctx, client)
++	if !s.Main.br.Config.Backfill.Enabled {
++		return
++	}
++	ticker := time.NewTicker(5 * time.Minute)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-catchup:
++		case <-ticker.C:
++		}
++		if ctx.Err() != nil {
++			return
++		}
++		s.catchUpExistingChannels(ctx, client)
++	}
++}
++
++func (s *SlackClient) catchUpExistingChannels(ctx context.Context, client *slack.Client) {
++	latestMessageIDs := s.getLatestMessageIDs(ctx, client)
++	if len(latestMessageIDs) == 0 || ctx.Err() != nil {
++		return
++	}
++	portals, err := s.UserLogin.Bridge.DB.UserPortal.GetAllForLogin(ctx, s.UserLogin.UserLogin)
++	if err != nil {
++		zerolog.Ctx(ctx).Err(err).Msg("Failed to fetch user portals for Slack catch-up")
++		return
++	}
++	for _, portal := range portals {
++		if ctx.Err() != nil {
++			return
++		}
++		s.queueChannelCatchup(portal.Portal, latestMessageIDs)
+ 	}
+ }
+ 
+@@ -340,12 +402,12 @@
+ 	return s.lastReadCache[channelID]
+ }
+ 
+-func (s *SlackClient) getLatestMessageIDs(ctx context.Context) map[string]string {
++func (s *SlackClient) getLatestMessageIDs(ctx context.Context, client *slack.Client) map[string]string {
+ 	if !s.IsRealUser {
+ 		return nil
+ 	}
+ 	log := zerolog.Ctx(ctx)
+-	clientCounts, err := s.Client.ClientCountsContext(ctx, &slack.ClientCountsParams{
++	clientCounts, err := client.ClientCountsContext(ctx, &slack.ClientCountsParams{
+ 		ThreadCountsByChannel: true,
+ 		OrgWideAware:          true,
+ 		IncludeFileChannels:   true,
+@@ -374,9 +436,9 @@
+ 	return latestMessageIDs
+ }
+ 
+-func (s *SlackClient) SyncChannels(ctx context.Context) {
++func (s *SlackClient) syncChannels(ctx context.Context, client *slack.Client) {
+ 	log := zerolog.Ctx(ctx)
+-	latestMessageIDs := s.getLatestMessageIDs(ctx)
++	latestMessageIDs := s.getLatestMessageIDs(ctx, client)
+ 	userPortals, err := s.UserLogin.Bridge.DB.UserPortal.GetAllForLogin(ctx, s.UserLogin.UserLogin)
+ 	if err != nil {
+ 		log.Err(err).Msg("Failed to fetch user portals")
+@@ -410,7 +472,7 @@
+ 			if totalLimit > 200 {
+ 				reqLimit = 100
+ 			}
+-			channelsChunk, nextCursor, err := s.Client.GetConversationsForUserContext(ctx, &slack.GetConversationsForUserParameters{
++			channelsChunk, nextCursor, err := client.GetConversationsForUserContext(ctx, &slack.GetConversationsForUserParameters{
+ 				Types:  []string{"public_channel", "private_channel", "mpim", "im"},
+ 				Limit:  reqLimit,
+ 				Cursor: cursor,
+@@ -441,7 +503,7 @@
+ 		var latestMessageID string
+ 		var hasCounts bool
+ 		if !s.IsRealUser {
+-			ch, err = s.Client.GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{
++			ch, err = client.GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{
+ 				ChannelID:         ch.ID,
+ 				IncludeLocale:     true,
+ 				IncludeNumMembers: true,
+@@ -475,24 +537,24 @@
+ 		})
+ 	}
+ 	for portalKey := range existingPortals {
+-		_, channelID := slackid.ParsePortalID(portalKey.ID)
+-		if channelID == "" {
+-			continue
+-		}
+-		latestMessageID, ok := latestMessageIDs[channelID]
+-		if !ok {
+-			// TODO delete portal if it's actually gone?
+-			continue
+-		}
+-		s.Main.br.QueueRemoteEvent(s.UserLogin, &SlackChatResync{
+-			SlackEventMeta: &SlackEventMeta{
+-				Type:      bridgev2.RemoteEventChatResync,
+-				PortalKey: portalKey,
+-			},
+-			Client:        s,
+-			LatestMessage: latestMessageID,
+-		})
++		s.queueChannelCatchup(portalKey, latestMessageIDs)
++	}
++}
++
++func (s *SlackClient) queueChannelCatchup(portalKey networkid.PortalKey, latestMessageIDs map[string]string) {
++	_, channelID := slackid.ParsePortalID(portalKey.ID)
++	latestMessageID := latestMessageIDs[channelID]
++	if channelID == "" || latestMessageID == "" || latestMessageID == "0000000000.000000" {
++		return
+ 	}
++	s.Main.br.QueueRemoteEvent(s.UserLogin, &SlackChatResync{
++		SlackEventMeta: &SlackEventMeta{
++			Type:      bridgev2.RemoteEventChatResync,
++			PortalKey: portalKey,
++		},
++		Client:        s,
++		LatestMessage: latestMessageID,
++	})
+ }
+ 
+ func (s *SlackClient) Disconnect() {
+@@ -501,6 +563,9 @@
+ }
+ 
+ func (s *SlackClient) disconnect() {
++	if cancel := s.stopChannelSync.Swap(nil); cancel != nil {
++		(*cancel)()
++	}
+ 	if rtm := s.RTM; rtm != nil {
+ 		err := rtm.Disconnect()
+ 		if err != nil {
