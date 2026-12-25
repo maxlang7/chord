@@ -12,7 +12,7 @@ use crate::{
     model::{Conversation, Message, day_label, one_line, source_label, time_label},
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
-use media::{DiscordEmoji, Entry, Event, Media, MentionMember, Request, RoomEmoji};
+use media::{DiscordCatalog, DiscordEmoji, Entry, Event, Media, MentionMember, Request, RoomEmoji};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -42,6 +42,7 @@ pub struct Gui {
     gallery: Vec<Target>,
     gallery_index: usize,
     file_busy: bool,
+    image_clipboard: Option<arboard::Clipboard>,
     profile_name: String,
     profile_id: String,
     settings_path: PathBuf,
@@ -53,6 +54,7 @@ pub struct Gui {
     message_search: bool,
     reaction_target: Option<ReactionPicker>,
     discord_emoji: BTreeMap<String, Option<Result<Vec<DiscordEmoji>, String>>>,
+    discord_roles: BTreeMap<String, Vec<String>>,
     discord_emoji_requested: BTreeMap<String, std::time::Instant>,
     room_custom_emoji: BTreeMap<String, Vec<RoomEmoji>>,
     emoji_usage: BTreeMap<String, BTreeSet<String>>,
@@ -73,6 +75,7 @@ impl Gui {
 
     fn with_settings_path(mut app: App, ctx: &egui::Context, settings_path: PathBuf) -> Self {
         app.native_ui = true;
+        app.set_repaint_context(ctx);
         let settings: Value = std::fs::read(&settings_path)
             .ok()
             .and_then(|s| serde_json::from_slice(&s).ok())
@@ -98,6 +101,7 @@ impl Gui {
             gallery: vec![],
             gallery_index: 0,
             file_busy: false,
+            image_clipboard: None,
             profile_name: String::new(),
             profile_id: String::new(),
             settings_path,
@@ -109,6 +113,7 @@ impl Gui {
             message_search: false,
             reaction_target: None,
             discord_emoji: BTreeMap::new(),
+            discord_roles: BTreeMap::new(),
             discord_emoji_requested: BTreeMap::new(),
             room_custom_emoji: BTreeMap::new(),
             emoji_usage: serde_json::from_value(settings["reactionUsage"].clone())
@@ -2285,7 +2290,7 @@ impl Gui {
         tokio::spawn(async move {
             let result = async {
                 let page = api.get(&path).await?;
-                anyhow::Ok(serde_json::from_value(page["items"].clone())?)
+                anyhow::Ok(serde_json::from_value::<DiscordCatalog>(page)?)
             }
             .await
             .map_err(|err| err.to_string());
@@ -2839,6 +2844,23 @@ impl Gui {
                 },
             });
         }
+        if chat.source == "discord"
+            && let Some(roles) = chat.server_id.as_ref().and_then(|id| self.discord_roles.get(id))
+        {
+            for role in roles {
+                let normalized = role.to_lowercase();
+                if normalized.contains(query) {
+                    suggestions.push(ComposerSuggestion {
+                        name: role.clone(),
+                        insert: format!("@{role}"),
+                        image: None,
+                        user_id: None,
+                        uses: 0,
+                        keywords: normalized,
+                    });
+                }
+            }
+        }
         suggestions.sort_by(|a, b| {
             (!a.keywords.starts_with(query), &a.keywords, &a.name).cmp(&(
                 !b.keywords.starts_with(query),
@@ -2903,6 +2925,7 @@ impl Gui {
         }
 
         let suggestions = if is_mention {
+            self.load_discord_emoji(chat, ui.ctx());
             self.load_composer_room(chat, ui.ctx());
             self.mention_suggestions(chat, &query)
         } else {
@@ -3077,7 +3100,7 @@ impl Gui {
                     } else if let Some(image) = emoji::icon(ui, &item.insert, 19.) {
                         image.paint_at(ui, icon);
                     }
-                    let label = if item.user_id.is_some() {
+                    let label = if is_mention {
                         ui.painter().text(
                             icon.center(),
                             egui::Align2::CENTER_CENTER,
@@ -3085,7 +3108,11 @@ impl Gui {
                             egui::FontId::proportional(14.),
                             p.blue,
                         );
-                        format!("@{}", item.name)
+                        if item.user_id.is_some() {
+                            format!("@{}", item.name)
+                        } else {
+                            format!("@{} · Role", item.name)
+                        }
                     } else {
                         format!(":{}:", item.name)
                     };
@@ -3127,6 +3154,7 @@ impl Gui {
                 )));
             edit.state.clone().store(ui.ctx(), edit.response.id);
             edit.response.request_focus();
+            ui.ctx().request_repaint();
             self.app.mode = Mode::Compose;
             store(ComposerCompletionMenu::default());
         } else {
@@ -3210,18 +3238,35 @@ impl Gui {
             .inner_margin(12)
             .show(ui, |ui| {
                 let before = self.app.editor.text.clone();
+                let mentions: Vec<_> = self
+                    .app
+                    .editor
+                    .resolved_mentions()
+                    .map(|(range, _)| range)
+                    .collect();
                 let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
                     let mut job = egui::text::LayoutJob::default();
                     job.wrap.max_width = width;
-                    emoji::append(
-                        &mut job,
-                        text.as_str(),
-                        egui::TextFormat {
-                            font_id: egui::TextStyle::Body.resolve(ui.style()),
-                            color: ui.visuals().text_color(),
-                            ..Default::default()
-                        },
-                    );
+                    let format = egui::TextFormat {
+                        font_id: egui::TextStyle::Body.resolve(ui.style()),
+                        color: ui.visuals().text_color(),
+                        ..Default::default()
+                    };
+                    let text = text.as_str();
+                    let mut offset = 0;
+                    if text == before && !mentions.is_empty() {
+                        let mention_format = egui::TextFormat {
+                            color: p.blue,
+                            background: p.raised,
+                            ..format.clone()
+                        };
+                        for range in &mentions {
+                            emoji::append(&mut job, &text[offset..range.start], format.clone());
+                            emoji::append(&mut job, &text[range.clone()], mention_format.clone());
+                            offset = range.end;
+                        }
+                    }
+                    emoji::append(&mut job, &text[offset..], format);
                     ui.fonts_mut(|fonts| fonts.layout_job(job))
                 };
                 let id = composer_id(chat);
@@ -3277,6 +3322,9 @@ impl Gui {
                     .inner;
                 emoji::paint_clipped(ui, &edit.galley, edit.galley_pos, edit.text_clip_rect);
                 self.app.editor.reconcile_mentions(&before);
+                if before != self.app.editor.text && !mentions.is_empty() {
+                    ui.ctx().request_repaint();
+                }
                 if enabled && matches!(chat.kind.as_str(), "chat" | "phone" | "email") {
                     self.complete_composer(ui, chat, &mut edit, menu, action, p);
                 }
@@ -3292,12 +3340,33 @@ impl Gui {
                     if chat.kind == "chat"
                         && ui
                             .add_enabled(
-                                !self.file_busy,
+                                enabled && !self.app.uploading_attachment,
                                 egui::Button::new("＋ Attach").frame(false),
                             )
                             .clicked()
                     {
                         self.pick_file(ui.ctx());
+                    }
+                    let paste_image = enabled
+                        && !self.app.uploading_attachment
+                        && chat.kind == "chat"
+                        && self.app.edit_message.is_none()
+                        && self.app.mode != Mode::Confirm
+                        && self.app.pending_attachment.is_none();
+                    if chat.kind == "chat"
+                        && ui
+                            .add_enabled(paste_image, egui::Button::new("Paste image").frame(false))
+                            .on_hover_text("Paste an image from the clipboard (Alt + V)")
+                            .clicked()
+                    {
+                        self.paste_image();
+                    } else if paste_image
+                        && response.has_focus()
+                        && ui.input_mut(|input| {
+                            input.consume_key(egui::Modifiers::ALT, egui::Key::V)
+                        })
+                    {
+                        self.paste_image();
                     }
                     ui.label(
                         RichText::new("Shift + Enter for a new line")
@@ -3306,6 +3375,7 @@ impl Gui {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let can_send = enabled
+                            && !self.app.uploading_attachment
                             && (!self.app.editor.text.trim().is_empty()
                                 || self.app.pending_attachment.is_some())
                             && self.app.mode != Mode::Confirm;
@@ -3339,6 +3409,50 @@ impl Gui {
                 }
             });
     }
+    fn paste_image(&mut self) {
+        self.app.notice = "Reading image from clipboard…".into();
+        self.app.upload_attachment("clipboard.png".into(), async {
+            tokio::task::spawn_blocking(|| {
+                use image::ImageEncoder;
+                let mut clipboard = arboard::Clipboard::new()?;
+                let data = clipboard
+                    .get_image()
+                    .map_err(|error| anyhow::anyhow!("Could not paste image: {error}"))?;
+                anyhow::ensure!(
+                    data.width.saturating_mul(data.height) <= 64_000_000,
+                    "Image exceeds 64 megapixels"
+                );
+                let mut png = Vec::new();
+                image::codecs::png::PngEncoder::new(&mut png).write_image(
+                    &data.bytes,
+                    data.width.try_into()?,
+                    data.height.try_into()?,
+                    image::ExtendedColorType::Rgba8,
+                )?;
+                Ok(png)
+            })
+            .await?
+        });
+    }
+
+    fn copy_image(&mut self, target: &Target) -> anyhow::Result<()> {
+        let Some(Entry::Ready { data, .. }) = self.media.cache.get(&target.key()) else {
+            anyhow::bail!("Image is still loading");
+        };
+        let pixels = image::load_from_memory(&data.bytes)?.into_rgba8();
+        if self.image_clipboard.is_none() {
+            self.image_clipboard = Some(arboard::Clipboard::new()?);
+        }
+        if let Some(clipboard) = &mut self.image_clipboard {
+            clipboard.set_image(arboard::ImageData {
+                width: pixels.width() as usize,
+                height: pixels.height() as usize,
+                bytes: std::borrow::Cow::Owned(pixels.into_raw()),
+            })?;
+        }
+        Ok(())
+    }
+
     fn pick_file(&mut self, ctx: &egui::Context) {
         self.file_busy = true;
         let tx = self.media.tx.clone();
@@ -3976,6 +4090,12 @@ impl Gui {
                         {
                             self.media.save_original(&target, ctx);
                         }
+                        if ui.button("Copy image").clicked() {
+                            self.app.notice = match self.copy_image(&target) {
+                                Ok(()) => "Image copied to clipboard".into(),
+                                Err(error) => format!("Could not copy image: {error}"),
+                            };
+                        }
                     });
                 });
                 if self.gallery.len() > 1 {
@@ -4086,7 +4206,13 @@ impl eframe::App for Gui {
                     }
                 }
                 Event::DiscordEmojis(guild_id, result) => {
-                    self.discord_emoji.insert(guild_id, Some(result));
+                    self.discord_emoji.insert(
+                        guild_id.clone(),
+                        Some(result.map(|catalog| {
+                            self.discord_roles.insert(guild_id, catalog.roles);
+                            catalog.items
+                        })),
+                    );
                 }
                 Event::DiscordReaction(chat_id, message_id, result) => match result {
                     Ok(key) => self.app.queue_reaction(&chat_id, &message_id, &key, true),
@@ -4198,7 +4324,9 @@ impl eframe::App for Gui {
                 ctx.request_repaint();
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
+        if let Some(delay) = self.app.next_refresh_in() {
+            ctx.request_repaint_after(delay);
+        }
     }
 }
 #[derive(Clone)]
@@ -5763,6 +5891,7 @@ mod tests {
             (":archived", egui::Key::Tab, ":archived: "),
             ("@vict", egui::Key::Tab, "@Victoria "),
             ("@vicky", egui::Key::Tab, "@Victoria "),
+            ("@push", egui::Key::Tab, "@Pusher "),
         ] {
             let ctx = egui::Context::default();
             let mut gui = Gui::new(App::new(None, true), &ctx);
@@ -5790,6 +5919,7 @@ mod tests {
                     thumbnail: false,
                 }],
             );
+            gui.discord_roles.insert("guild".into(), vec!["Pusher".into()]);
             gui.discord_emoji.insert(
                 "guild".into(),
                 Some(Ok(vec![DiscordEmoji {
@@ -5799,7 +5929,7 @@ mod tests {
                 }])),
             );
             let run = |gui: &mut Gui, events, focus| {
-                let _ = ctx.run(
+                ctx.run(
                     egui::RawInput {
                         events,
                         ..Default::default()
@@ -5813,7 +5943,7 @@ mod tests {
                             gui.composer(ui, &chat, gui.theme.palette(ctx.theme()));
                         });
                     },
-                );
+                )
             };
             run(&mut gui, vec![], true);
             run(&mut gui, vec![egui::Event::Text(query.into())], false);
@@ -5831,6 +5961,39 @@ mod tests {
             );
             assert_eq!(gui.app.editor.text, expected);
             assert!(!gui.composer_completion_open);
+            if let Some(mention) = expected
+                .strip_suffix(' ')
+                .filter(|text| *text == "@Victoria")
+            {
+                fn highlighted(shape: &egui::Shape, mention: &str, palette: Palette) -> bool {
+                    match shape {
+                        egui::Shape::Text(text) => {
+                            let job = &text.galley.job;
+                            job.text.starts_with(mention)
+                                && job
+                                    .sections
+                                    .iter()
+                                    .filter(|section| {
+                                        section.format.color == palette.blue
+                                            && section.format.background == palette.raised
+                                    })
+                                    .map(|section| section.byte_range.len())
+                                    .sum::<usize>()
+                                    == mention.len()
+                        }
+                        egui::Shape::Vec(shapes) => shapes
+                            .iter()
+                            .any(|shape| highlighted(shape, mention, palette)),
+                        _ => false,
+                    }
+                }
+                let palette = gui.theme.palette(ctx.theme());
+                let output = run(&mut gui, vec![], false);
+                assert!(output
+                    .shapes
+                    .iter()
+                    .any(|shape| highlighted(&shape.shape, mention, palette)));
+            }
         }
     }
 

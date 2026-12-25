@@ -6,7 +6,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
-    time::Instant,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use unicode_segmentation::UnicodeSegmentation;
@@ -111,31 +112,34 @@ impl Editor {
         self.text.replace_range(range, replacement);
     }
 
+    pub(crate) fn resolved_mentions(
+        &self,
+    ) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+        self.mentions.iter().filter_map(|mention| {
+            let range = &mention.range;
+            let label = self.text.get(range.clone())?;
+            let joined_to_word = self.text[range.end..]
+                .starts_with(|c: char| c.is_alphanumeric() || c == '_');
+            (label.starts_with('@') && !joined_to_word)
+                .then(|| (range.clone(), mention.user_id.as_str()))
+        })
+    }
+
     fn mention_payload(&self) -> Option<(String, BTreeSet<&str>)> {
         let mut users = BTreeSet::new();
         let mut html = String::new();
         let mut cursor = 0;
-        for mention in &self.mentions {
-            let range = &mention.range;
-            let Some(label) = self
-                .text
-                .get(range.clone())
-                .filter(|label| label.starts_with('@'))
-            else {
-                continue;
-            };
-            if range.start < cursor
-                || self.text[range.end..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
-            {
+        for (range, user_id) in self.resolved_mentions() {
+            if range.start < cursor {
                 continue;
             }
             append_html(&mut html, &self.text[cursor..range.start]);
             html.push_str("<a href=\"https://matrix.to/#/");
-            html.push_str(&urlencoding::encode(&mention.user_id));
+            html.push_str(&urlencoding::encode(user_id));
             html.push_str("\">");
-            append_html(&mut html, label);
+            append_html(&mut html, &self.text[range.clone()]);
             html.push_str("</a>");
-            users.insert(mention.user_id.as_str());
+            users.insert(user_id);
             cursor = range.end;
         }
         append_html(&mut html, &self.text[cursor..]);
@@ -343,6 +347,7 @@ pub struct App {
     pub search: String,
     pub reply: Option<Message>,
     pub pending_attachment: Option<Value>,
+    pub(crate) uploading_attachment: bool,
     pub edit_message: Option<String>,
     pub reaction: usize,
     pub notice: String,
@@ -370,7 +375,7 @@ pub struct App {
     pub last_refresh: Instant,
     pub last_message_refresh: Instant,
     pub last_login_poll: Instant,
-    pub tx: UnboundedSender<Response>,
+    pub tx: ResponseSender,
     pub rx: UnboundedReceiver<Response>,
     drafts: HashMap<String, Draft>,
     pub confirm_body: Option<Value>,
@@ -404,9 +409,29 @@ pub struct App {
 pub const REACTIONS: &[&str] = &[
     "👍", "❤️", "😂", "🎉", "👀", "🙏", "✅", "🔥", "💙", "😮", "😢", "💯",
 ];
+#[derive(Clone)]
+pub struct ResponseSender {
+    channel: UnboundedSender<Response>,
+    repaint: Arc<OnceLock<eframe::egui::Context>>,
+}
+
+impl ResponseSender {
+    pub fn send(&self, response: Response) -> Result<(), tokio::sync::mpsc::error::SendError<Response>> {
+        self.channel.send(response)?;
+        if let Some(ctx) = self.repaint.get() {
+            ctx.request_repaint();
+        }
+        Ok(())
+    }
+}
+
 impl App {
     pub fn new(api: Option<Api>, demo: bool) -> Self {
-        let (tx, rx) = unbounded_channel();
+        let (channel, rx) = unbounded_channel();
+        let tx = ResponseSender {
+            channel,
+            repaint: Arc::default(),
+        };
         let read_tx = api.clone().filter(|_| !demo).map(|api| {
             let (queue, mut reads) = unbounded_channel::<(String, u64, bool)>();
             let responses = tx.clone();
@@ -443,6 +468,7 @@ impl App {
             search: String::new(),
             reply: None,
             pending_attachment: None,
+            uploading_attachment: false,
             edit_message: None,
             reaction: 0,
             notice: "Connecting to your local accounts…".into(),
@@ -1350,7 +1376,7 @@ impl App {
         shown
     }
 
-    fn submit_outgoing(api: Option<&Api>, tx: &UnboundedSender<Response>, item: &Outgoing) {
+    fn submit_outgoing(api: Option<&Api>, tx: &ResponseSender, item: &Outgoing) {
         let Some(api) = api.cloned() else { return };
         let route = Api::conversation(
             &item.chat_id,
@@ -1810,6 +1836,39 @@ impl App {
             _ => {}
         }
     }
+    pub fn set_repaint_context(&self, ctx: &eframe::egui::Context) {
+        let _ = self.tx.repaint.set(ctx.clone());
+    }
+
+    fn refresh_deadlines(&self) -> [Option<Instant>; 4] {
+        let browsing = self.native_ui || self.mode == Mode::Browse;
+        let message_delay = if self.active.as_ref().is_some_and(|c| c.kind == "email") {
+            30
+        } else {
+            5
+        };
+        [
+            (!self.demo).then(|| self.last_connection_refresh + Duration::from_secs(30)),
+            (!self.demo && browsing && !self.loading)
+                .then(|| self.last_refresh + Duration::from_secs(30)),
+            (!self.demo && browsing && !self.message_loading && self.active.is_some())
+                .then(|| self.last_message_refresh + Duration::from_secs(message_delay)),
+            (self.mode == Mode::Login && self.login["type"] == "display_and_wait" && !self.login_busy)
+                .then(|| self.last_login_poll + Duration::from_secs(1)),
+        ]
+    }
+
+    pub fn next_refresh_in(&self) -> Option<Duration> {
+        if !self.rx.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        self.refresh_deadlines()
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
     pub fn poll(&mut self) {
         if !self.native_ui
             && matches!(self.mode, Mode::Browse | Mode::Image)
@@ -1889,6 +1948,7 @@ impl App {
                     self.pump_reactions();
                 }
                 Response::Uploaded(id, r) => {
+                    self.uploading_attachment = false;
                     if self.active.as_ref().is_none_or(|c| c.id != id) {
                         match r {
                             Ok(v) => {
@@ -2249,34 +2309,18 @@ impl App {
                 }
             }
         }
-        if !self.demo && self.last_connection_refresh.elapsed().as_secs() >= 30 {
+        let now = Instant::now();
+        let [connections, inbox, messages, login] = self.refresh_deadlines();
+        if connections.is_some_and(|deadline| deadline <= now) {
             self.load_connections();
         }
-        if !self.demo
-            && self.last_refresh.elapsed().as_secs() >= 30
-            && !self.loading
-            && (self.mode == Mode::Browse || self.native_ui)
-        {
+        if inbox.is_some_and(|deadline| deadline <= now) {
             self.refresh_inbox(false, false, self.inbox_paged);
         }
-        if !self.demo
-            && (self.native_ui || self.mode == Mode::Browse)
-            && !self.message_loading
-            && self.active.is_some()
-            && self.last_message_refresh.elapsed().as_secs()
-                >= if self.active.as_ref().is_some_and(|c| c.kind == "email") {
-                    30
-                } else {
-                    5
-                }
-        {
+        if messages.is_some_and(|deadline| deadline <= now) {
             self.request_messages(false, true, false);
         }
-        if self.mode == Mode::Login
-            && self.login["type"] == "display_and_wait"
-            && !self.login_busy
-            && self.last_login_poll.elapsed().as_secs() >= 1
-        {
+        if login.is_some_and(|deadline| deadline <= now) {
             self.last_login_poll = Instant::now();
             self.login_busy = true;
             if let Some(api) = self.api.clone() {
@@ -2677,26 +2721,42 @@ impl App {
         }
     }
     pub fn upload(&mut self, path: std::path::PathBuf) {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("attachment")
+            .to_owned();
+        self.upload_attachment(name, async move { Ok(tokio::fs::read(path).await?) });
+    }
+
+    pub(crate) fn upload_attachment(
+        &mut self,
+        name: String,
+        load: impl std::future::Future<Output = anyhow::Result<Vec<u8>>> + Send + 'static,
+    ) {
+        if self.uploading_attachment {
+            return;
+        }
         self.mode = Mode::Compose;
         let Some(chat) = self.active.as_ref().map(|c| c.id.clone()) else {
             return;
         };
         if let Some(api) = self.api.clone() {
+            self.uploading_attachment = true;
             let tx = self.tx.clone();
             tokio::spawn(async move {
                 let r = async {
-                    let bytes = tokio::fs::read(&path).await?;
-                    if bytes.len() > 20 * 1024 * 1024 {
+                    let bytes = load.await?;
+                    if bytes.len() > crate::images::MAX_BYTES {
                         anyhow::bail!("Attachments must be 20 MB or smaller")
                     }
                     let content = base64_encode(&bytes);
-                    let name = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("attachment");
+                    let mime_type = image::guess_format(&bytes)
+                        .map(|format| format.to_mime_type())
+                        .unwrap_or("application/octet-stream");
                     api.post(
                         "/api/v1/assets/upload/base64",
-                        json!({"content":content,"fileName":name,"mimeType": image::guess_format(&bytes).map(|f| f.to_mime_type()).unwrap_or("application/octet-stream")}),
+                        json!({"content":content,"fileName":name,"mimeType":mime_type}),
                     )
                     .await
                 }

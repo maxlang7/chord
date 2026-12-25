@@ -63,7 +63,7 @@ pub enum Event {
     Notice(String),
     Search(u64, Result<serde_json::Value, String>),
     ComposerRoom(String, Vec<MentionMember>, Vec<RoomEmoji>),
-    DiscordEmojis(String, Result<Vec<DiscordEmoji>, String>),
+    DiscordEmojis(String, Result<DiscordCatalog, String>),
     DiscordReaction(String, String, Result<String, String>),
 }
 
@@ -84,6 +84,13 @@ pub struct RoomEmoji {
     pub mxc: Option<String>,
     #[serde(default)]
     pub thumbnail: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub struct DiscordCatalog {
+    pub items: Vec<DiscordEmoji>,
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -117,11 +124,17 @@ impl Media {
     pub fn request(&mut self, request: Request, api: Option<Api>, ctx: &egui::Context) {
         let key = request.key();
         let avatar = matches!(&request, Request::Avatar(_) | Request::SelfAvatar(_));
-        let retry = matches!(self.cache.get(&key), Some(Entry::Failed(_)))
-            && self
-                .retries
-                .get(&key)
-                .is_some_and(|(attempts, after)| *attempts < 3 && Instant::now() >= *after);
+        let mut retry = false;
+        if matches!(self.cache.get(&key), Some(Entry::Failed(_)))
+            && let Some(&(attempts, after)) = self.retries.get(&key)
+            && attempts < 3
+        {
+            if let Some(delay) = after.checked_duration_since(Instant::now()) {
+                ctx.request_repaint_after(delay);
+            } else {
+                retry = true;
+            }
+        }
         if (self.cache.contains_key(&key) && !retry)
             || self.pending >= 16
             || (avatar && self.pending_avatars >= 2)
@@ -224,6 +237,9 @@ impl Media {
                 }
                 event => others.push(event),
             }
+        }
+        if !self.rx.is_empty() {
+            ctx.request_repaint();
         }
         self.evict();
         others
