@@ -127,6 +127,20 @@ submission does not prove delivery to the remote recipient.
 Open chats and phone threads refresh every five seconds. Open email threads and
 the inbox refresh every thirty seconds while the native composer is in use.
 
+## Starting a chat
+
+Select **+ New chat** above the inbox, or press Ctrl+N. Choose a Discord, Slack,
+or WhatsApp account, then pick people. One person opens a direct chat. Two or more
+create a group, and Chord opens it ready for the first message.
+
+- Slack groups hold up to eight other people from the same workspace and use the
+  members' names as the title. Choosing the same people again opens the existing group.
+- Discord groups hold up to nine of your Discord friends and can be named.
+- WhatsApp groups can be named. Type a number with its country code, such as
+  `+1 412…`, to add someone who is not a contact. A blank name uses first names.
+
+Creating a WhatsApp or Discord group adds people immediately, before you send anything.
+
 ## Local caching
 
 Opening a recently visited conversation restores its messages and reading position

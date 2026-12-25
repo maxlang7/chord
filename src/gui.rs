@@ -3,6 +3,7 @@ mod icons;
 pub(crate) mod links;
 mod media;
 mod message_copy;
+mod new_chat;
 mod theme;
 mod video;
 
@@ -68,6 +69,8 @@ pub struct Gui {
     search_seq: u64,
     search_results: Value,
     logo: Option<egui::TextureHandle>,
+    new_chat: Option<new_chat::NewChat>,
+    new_chat_session: u64,
 }
 impl Gui {
     pub fn new(app: App, ctx: &egui::Context) -> Self {
@@ -128,6 +131,8 @@ impl Gui {
             search_seq: 0,
             search_results: Value::Null,
             logo: None,
+            new_chat: None,
+            new_chat_session: 0,
         }
     }
     fn apply_fonts(ctx: &egui::Context, font: FontStyle) {
@@ -590,6 +595,15 @@ impl Gui {
             if self.app.loading && self.app.conversations.is_empty() {
                 ui.spinner();
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("+ New chat")
+                    .on_hover_text("Start a Discord, Slack, or WhatsApp chat (Ctrl+N)")
+                    .clicked()
+                {
+                    self.open_new_chat(ui.ctx());
+                }
+            });
         });
         ui.add_space(3.0);
         let width = ui.available_width();
@@ -3653,6 +3667,7 @@ impl Gui {
             Mode::Accounts | Mode::Login => self.accounts_window(ctx, p),
             _ => {}
         }
+        self.new_chat_window(ctx, p);
         self.gallery_window(ctx, p);
         if let Some(player) = &mut self.video
             && player.show(ctx)
@@ -4270,6 +4285,12 @@ impl Gui {
             self.clear_message_selection();
             return;
         }
+        if self.new_chat.is_some() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.new_chat = None;
+            }
+            return;
+        }
         if !std::mem::take(&mut self.composer_completion_open)
             && self.gallery.is_empty()
             && self.video.is_none()
@@ -4304,6 +4325,9 @@ impl eframe::App for Gui {
                 || i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)
         }) {
             self.search_focus = true;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+            self.open_new_chat(ctx);
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R)) {
             self.app.refresh_now();
@@ -4341,6 +4365,10 @@ impl eframe::App for Gui {
                         self.app.notice = format!("Could not load Discord emoji: {error}")
                     }
                 },
+                Event::NewChat(event) => {
+                    let now = ctx.input(|i| i.time);
+                    self.new_chat_event(event, now);
+                }
                 Event::File(file) => {
                     self.file_busy = false;
                     self.app.notice = "Uploading attachment…".into();

@@ -65,6 +65,7 @@ pub enum Event {
     ComposerRoom(String, Vec<MentionMember>, Vec<RoomEmoji>),
     DiscordEmojis(String, Result<DiscordCatalog, String>),
     DiscordReaction(String, String, Result<String, String>),
+    NewChat(super::new_chat::Event),
 }
 
 #[derive(Clone, serde::Deserialize)]
