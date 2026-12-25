@@ -20,8 +20,11 @@ async function migrate(){
   }
   }
  }catch(e){if(e.code!=='ENOENT')throw e}
- for(const row of cache.entries('')){
-  const stamp=archive.capture(row.key,row.value,{kind:row.kind,historical:true,capturedAt:row.touched});
+ // Load one value at a time. Reading the whole cache at once left over 1 GB resident.
+ const rows=cache.db.prepare('SELECT key,touched,kind FROM cache WHERE namespace=? ORDER BY updated').all(namespace);
+ for(const row of rows){
+  const saved=cache.peek(row.key);if(!saved)continue;
+  const stamp=archive.capture(row.key,saved.value,{kind:row.kind,historical:true,capturedAt:row.touched});
   cache.db.prepare('UPDATE cache SET event_at=? WHERE namespace=? AND key=?').run(stamp,namespace,row.key);await yieldWork();
  }
  archive.meta('migration',{state:'complete',importedMessageObservations:count,completedAt:new Date().toISOString()});

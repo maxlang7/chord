@@ -1,5 +1,5 @@
 import {parentPort,workerData} from 'node:worker_threads';
-import {getMatrix,matrixRequest,closeMatrix} from './matrix-provider.mjs';
+import {checkMatrixSendIdentity,getMatrix,matrixRequest,closeMatrix} from './matrix-provider.mjs';
 parentPort.on('message',async ({id,action,args})=>{
  try {
   let data;
@@ -9,6 +9,12 @@ parentPort.on('message',async ({id,action,args})=>{
    const p=await getMatrix(workerData);
    if(action==='refresh'){await p.refreshRooms();data={success:true}}
    else if(action==='crypto')data={crypto:await p.client.crypto.status(),lastError:p.error};
+   else if(action==='scheduledUpload'){
+    checkMatrixSendIdentity(p.account,args[1]);
+    const upload=p.uploads.get(args[0]);
+    if(!upload||Date.now()-upload.at>3600000)throw Object.assign(new Error('Attachment upload expired. Attach the file again.'),{status:422});
+    data={content:upload.bytes.toString('base64'),fileName:upload.name,mimeType:upload.mime};
+   }
    else if(action==='attachment'){
     const [roomId,eventId,index,expectedID]=args;
     const message=await p.client.messages.get({roomId,eventId});

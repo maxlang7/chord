@@ -73,7 +73,11 @@ def start(kind, command):
     raise RuntimeError(f'Chord {kind} is still starting. See private/desktop-{kind}.log.')
 
 
-def start_backend(supervise=False):
+def start_backend(supervise=False, prepared_runtime=False):
+    runtime_command = ['node', str(ROOT / 'scripts/runtime.mjs')]
+    if not prepared_runtime:
+        runtime_command = ['/run/current-system/sw/bin/nix-shell', str(ROOT / 'runtime.nix'),
+                           '--run', 'exec node scripts/runtime.mjs']
     with (PRIVATE / 'desktop-start.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -81,8 +85,7 @@ def start_backend(supervise=False):
             return
         while True:
             try:
-                start('runtime', ['/run/current-system/sw/bin/nix-shell', str(ROOT / 'runtime.nix'),
-                                  '--run', 'exec node scripts/runtime.mjs'])
+                start('runtime', runtime_command)
                 start('api', ['node', str(ROOT / 'server.mjs')])
             except (OSError, ValueError, RuntimeError) as error:
                 if not supervise:
@@ -109,7 +112,7 @@ def main():
     PRIVATE.mkdir(mode=0o700, exist_ok=True)
     os.chdir(ROOT)
     if '--backend-only' in sys.argv:
-        start_backend(supervise=True)
+        start_backend(supervise=True, prepared_runtime='--prepared-runtime' in sys.argv)
         return
     # Keep one client per desktop session, including during slow cold starts.
     client_lock = (PRIVATE / 'desktop-window.lock').open('a')

@@ -2,6 +2,7 @@ mod emoji;
 mod icons;
 pub(crate) mod links;
 mod media;
+mod video;
 mod message_copy;
 mod theme;
 
@@ -40,6 +41,7 @@ pub struct Gui {
     icon_style: icons::IconStyle,
     search: String,
     gallery: Vec<Target>,
+    video: Option<video::Player>,
     gallery_index: usize,
     file_busy: bool,
     image_clipboard: Option<arboard::Clipboard>,
@@ -51,7 +53,6 @@ pub struct Gui {
     unread_marker: Option<String>,
     search_due: Option<f64>,
     search_focus: bool,
-    message_search: bool,
     reaction_target: Option<ReactionPicker>,
     discord_emoji: BTreeMap<String, Option<Result<Vec<DiscordEmoji>, String>>>,
     discord_roles: BTreeMap<String, Vec<String>>,
@@ -99,6 +100,7 @@ impl Gui {
             icon_style: icons::IconStyle::from_setting(settings["iconStyle"].as_str()),
             search: String::new(),
             gallery: vec![],
+            video: None,
             gallery_index: 0,
             file_busy: false,
             image_clipboard: None,
@@ -110,7 +112,6 @@ impl Gui {
             unread_marker: None,
             search_due: None,
             search_focus: false,
-            message_search: false,
             reaction_target: None,
             discord_emoji: BTreeMap::new(),
             discord_roles: BTreeMap::new(),
@@ -262,6 +263,10 @@ impl Gui {
         self.app.server_label.clear();
         self.app.search.clear();
         self.search.clear();
+        self.search_seq += 1;
+        self.search_results = Value::Null;
+        self.search_busy = false;
+        self.search_due = None;
         self.app.selection = 0;
         self.app.unread = false;
         self.app.mode = Mode::Browse;
@@ -582,7 +587,7 @@ impl Gui {
     fn inbox_header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("Inbox");
-            if self.app.loading {
+            if self.app.loading && self.app.conversations.is_empty() {
                 ui.spinner();
             }
         });
@@ -599,7 +604,7 @@ impl Gui {
                     self.app.refresh_now();
                 }
                 self.account_filter(ui, compact);
-                if !self.message_search {
+                {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.spacing_mut().icon_width = if compact { 10. } else { 12. };
                         ui.spacing_mut().icon_width_inner = if compact { 7. } else { 8. };
@@ -638,15 +643,9 @@ impl Gui {
             .show(ctx, |ui| {
                 self.inbox_header(ui);
                 ui.add_space(10.);
-                ui.horizontal(|ui| {
-                    let compact = ui.available_width() < 295.;
-                    let size = if compact { 12. } else { 14. };
-                    if ui.selectable_label(!self.message_search, RichText::new("Conversations").size(size)).clicked() { self.message_search = false; self.search_due = Some(0.0); }
-                    if ui.selectable_label(self.message_search, RichText::new("Message text").size(size)).clicked() { self.message_search = true; self.search_due = Some(0.0); }
-                });
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.search)
-                        .hint_text(if self.message_search { "Search messages and email…" } else { "Search conversations…" })
+                        .hint_text("Search chats and messages…")
                         .desired_width(f32::INFINITY),
                 );
                 if self.search_focus {
@@ -657,56 +656,43 @@ impl Gui {
                 if search.changed() {
                     self.search_seq += 1;
                     self.search_results = Value::Null;
-                    self.search_busy = self.message_search && !self.search.trim().is_empty();
+                    self.search_busy = !self.search.trim().is_empty();
                     self.search_due = Some(now + if self.search.trim().is_empty() { 0.0 } else { 0.2 });
                 }
-                let submit = !self.search.is_empty() && (ui.small_button("Search").clicked()
-                    || (search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))));
-                if submit || self.search_due.is_some_and(|due| now >= due) {
+                if self.search_due.is_some_and(|due| now >= due) {
                     self.search_due = None;
-                    if self.message_search {
-                        self.search_busy = false;
-                        self.run_search(ctx);
-                    } else if self.app.search != self.search || submit {
+                    if self.app.search != self.search {
                         self.app.search = self.search.clone();
                         self.app.selection = 0;
                         self.app.refresh(false);
                     }
+                    self.run_search(ctx);
                 } else if let Some(due) = self.search_due {
-                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(due - now));
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
                 }
-                if self.message_search {
-                    if self.search_busy { ui.spinner(); }
-                    ui.add(egui::Label::new(RichText::new("Search all saved messages and filenames, including compressed archives. Works offline.").small().color(p.muted)).wrap());
-                    let hits: Vec<_> = self.search_results["items"].as_array().into_iter().flatten()
-                        .filter_map(|hit| {
-                            let chat = serde_json::from_value::<Conversation>(hit["conversation"].clone()).ok()?;
-                            self.app.account_visible(&chat).then_some((hit.clone(), chat))
-                        }).collect();
-                    egui::ScrollArea::vertical().id_salt("search-results").show(ui, |ui| {
-                        if hits.is_empty() && !self.search_busy { ui.label("No matching messages."); }
-                        for (hit, chat) in hits {
-                            let text = hit["message"]["text"].as_str().unwrap_or("");
-                            let saved = if hit["archived"] == true { " · archive" } else { " · saved locally" };
-                            let label = format!("{} · {}{}\n{}", chat.title, source_label(&chat.source), saved, one_line(text).chars().take(130).collect::<String>());
-                            if ui.add_sized([ui.available_width(), 72.], egui::Button::new(label).wrap()).clicked() {
-                                self.choose_chat(chat);
-                                self.scroll_to = hit["message"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-                            }
-                        }
-                        if self.search_results["hasMore"] == true && !self.search_busy && ui.button("More results").clicked() { self.search_page(ctx, true); }
-                    });
-                    for error in self.search_results["errors"].as_array().into_iter().flatten() { ui.label(RichText::new(format!("{}: {}", error["source"].as_str().unwrap_or("Account"), error["error"].as_str().unwrap_or("Unavailable"))).small().color(p.muted)); }
-                    return;
-                }
+                let searching = !self.search.trim().is_empty();
+                let hits: Vec<_> = self.search_results["items"].as_array().into_iter().flatten()
+                    .filter_map(|hit| {
+                        let chat = serde_json::from_value::<Conversation>(hit["conversation"].clone()).ok()?;
+                        (self.app.account_visible(&chat)
+                            && (self.app.source == 0 || chat.source == crate::model::SOURCES[self.app.source].0))
+                            .then_some((hit.clone(), chat))
+                    }).collect();
                 ui.add_space(10.);
                 ui.separator();
-                let chats: Vec<Conversation> = self.app.visible().into_iter().cloned().collect();
+                let chats: Vec<Conversation> = if self.app.search == self.search {
+                    self.app.visible().into_iter().cloned().collect()
+                } else {
+                    Vec::new()
+                };
                 egui::ScrollArea::vertical()
                     .id_salt("inbox-scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if chats.is_empty() {
+                        if searching {
+                            ui.label(RichText::new("Chats").small().color(p.muted));
+                        }
+                        if chats.is_empty() && !searching {
                             ui.add_space(25.);
                             ui.label(
                                 RichText::new(if self.app.loading {
@@ -757,6 +743,37 @@ impl Gui {
                             && ui.add_enabled(!self.app.loading, egui::Button::new("Load more conversations")).clicked()
                         {
                             self.app.refresh(true);
+                        }
+                        if searching {
+                            if self.app.loading || self.app.search != self.search {
+                                ui.spinner();
+                            } else if chats.is_empty() {
+                                ui.label(RichText::new("No matching chats.").small().color(p.muted));
+                            }
+                            ui.add_space(10.);
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Messages").small().color(p.muted));
+                                if self.search_busy { ui.spinner(); }
+                            });
+                            if hits.is_empty() && !self.search_busy {
+                                ui.label(RichText::new("No matching messages.").small().color(p.muted));
+                            }
+                            for (hit, chat) in hits {
+                                let text = hit["message"]["text"].as_str().unwrap_or("");
+                                let saved = if hit["archived"] == true { " · archive" } else { " · saved locally" };
+                                let label = format!("{} · {}{}\n{}", chat.title, source_label(&chat.source), saved, one_line(text).chars().take(130).collect::<String>());
+                                if ui.add_sized([ui.available_width(), 72.], egui::Button::new(label).wrap()).clicked() {
+                                    self.choose_chat(chat);
+                                    self.scroll_to = hit["message"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                                }
+                            }
+                            if self.search_results["hasMore"] == true && !self.search_busy && ui.button("More results").clicked() {
+                                self.search_page(ctx, true);
+                            }
+                            for error in self.search_results["errors"].as_array().into_iter().flatten() {
+                                ui.label(RichText::new(format!("{}: {}", error["source"].as_str().unwrap_or("Account"), error["error"].as_str().unwrap_or("Unavailable"))).small().color(p.muted));
+                            }
                         }
                     });
             });
@@ -1372,6 +1389,14 @@ impl Gui {
                     .stick_to_bottom(self.scroll_to.is_none())
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        let height_id = ui.id().with("history-height");
+                        let previous_height = ui.data(|data| data.get_temp::<f32>(height_id));
+                        if !messages.is_empty()
+                            && let Some(height) = previous_height
+                        {
+                            ui.add_space((ui.available_height() - height).max(0.));
+                        }
+                        let history_top = ui.cursor().top();
                         if self.app.message_cursor.is_some()
                             && ui
                                 .add_enabled(
@@ -1445,6 +1470,12 @@ impl Gui {
                             ui.label(RichText::new("No messages loaded yet.").color(p.muted));
                         }
                         ui.add_space(10.);
+                        let height = ui.min_rect().bottom() - history_top;
+                        if previous_height.is_none_or(|old| (height - old).abs() > 0.5) {
+                            ui.data_mut(|data| data.insert_temp(height_id, height));
+                            ui.ctx()
+                                .request_discard("align short conversations above the composer");
+                        }
                     });
                 if self
                     .app
@@ -1482,6 +1513,7 @@ impl Gui {
     fn can_select_messages(&self, ctx: &egui::Context) -> bool {
         matches!(self.app.mode, Mode::Browse | Mode::Compose)
             && self.gallery.is_empty()
+            && self.video.is_none()
             && self.reaction_target.is_none()
             && self.reaction_detail.is_none()
             && ctx.memory(|memory| memory.top_modal_layer().is_none())
@@ -1779,6 +1811,15 @@ impl Gui {
                                                 .unwrap_or(0);
                                         }
                                     } else {
+                                        if video::is_video(a)
+                                            && ui.button(format!("▶ Play {}", target.name())).clicked()
+                                        {
+                                            self.video = Some(video::Player::open(
+                                                target.clone(),
+                                                self.app.api.clone(),
+                                                ui.ctx(),
+                                            ));
+                                        }
                                         if ui
                                             .button(
                                                 RichText::new(format!(
@@ -1872,6 +1913,7 @@ impl Gui {
             && !shift_click
             && matches!(self.app.mode, Mode::Browse | Mode::Compose)
             && self.gallery.is_empty()
+            && self.video.is_none()
             && self.reaction_target.is_none()
             && self.reaction_detail.is_none()
             && !egui::Popup::is_any_open(ui.ctx())
@@ -3545,6 +3587,11 @@ impl Gui {
             _ => {}
         }
         self.gallery_window(ctx, p);
+        if let Some(player) = &mut self.video
+            && player.show(ctx)
+        {
+            self.video = None;
+        }
     }
     fn contacts_window(&mut self, ctx: &egui::Context, p: Palette) {
         let mut open = true;
@@ -4158,6 +4205,7 @@ impl Gui {
         }
         if !std::mem::take(&mut self.composer_completion_open)
             && self.gallery.is_empty()
+            && self.video.is_none()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.app.mode = if self.app.mode == Mode::Confirm {
@@ -4180,10 +4228,11 @@ impl eframe::App for Gui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.reaction_picker(ctx);
         self.show_reaction_detail(ctx);
+        self.app.background = !ctx.input(|i| i.focused);
         self.app.poll();
         self.observe_reaction_usage();
         self.handle_escape(ctx);
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
             self.search_focus = true;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R)) {
@@ -4834,6 +4883,9 @@ fn initials(name: &str) -> String {
 // Mac, so a packaged app must store settings under its per-user Application Support folder.
 // Other platforms and source checkouts keep using private/ui.json next to the source.
 fn settings_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CHORD_UI_SETTINGS") {
+        return PathBuf::from(path);
+    }
     if cfg!(all(target_os = "macos", not(test)))
         && let Some(home) = std::env::var_os("HOME")
     {
@@ -4958,6 +5010,28 @@ mod tests {
         let reloaded = Gui::with_settings_path(App::new(None, true), &ctx, path.clone());
         assert!(reloaded.app.hidden_accounts.contains("slack"));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unified_search_shows_chats_before_message_hits() {
+        let ctx = egui::Context::default();
+        let mut gui = Gui::new(App::new(None, true), &ctx);
+        let mut chat = gui.app.conversations[0].clone();
+        chat.title = "Search target".into();
+        gui.app.conversations = vec![chat.clone()];
+        gui.search = "target".into();
+        gui.app.search = gui.search.clone();
+        gui.search_results = json!({"items":[{"conversation":chat,"message":{"text":"matching body"}}]});
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 700.))),
+            ..Default::default()
+        }, |ctx| gui.inbox(ctx, gui.theme.palette(ctx.theme())));
+        let position = |label: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos.y),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing {label}"));
+        assert!(position("Chats") < position("Messages"));
+        assert_eq!(gui.app.visible()[0].title, "Search target");
     }
 
     #[test]
@@ -5378,6 +5452,54 @@ mod tests {
             });
         }
     }
+    #[test]
+    fn consecutive_short_messages_use_content_height() {
+        let ctx = egui::Context::default();
+        let mut gui = Gui::new(App::new(None, true), &ctx);
+        gui.app.messages = ["Sounds good!", "Thanks!"]
+            .into_iter()
+            .map(|text| Message {
+                id: text.into(),
+                text: text.into(),
+                sender_name: "Sam".into(),
+                timestamp: "2026-11-11T10:00:00Z".into(),
+                ..Default::default()
+            })
+            .collect();
+        for height in [500., 900.] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000., height),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| gui.thread(ctx, gui.theme.palette(ctx.theme())),
+            );
+            let y = |body: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == body => Some(text.pos.y),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("message missing at height {height}: {body}"))
+            };
+            let composer_gap = y("Write a message…") - y("Thanks!");
+            assert!(
+                (0.0..110.0).contains(&composer_gap),
+                "gap before composer was {composer_gap}"
+            );
+            let gap = y("Thanks!") - y("Sounds good!");
+            assert!(
+                (30.0..120.0).contains(&gap),
+                "short message spacing was {gap}"
+            );
+        }
+    }
+
     #[test]
     fn unread_opening_scrolls_to_the_divider_instead_of_sticking_to_latest() {
         let ctx = egui::Context::default();

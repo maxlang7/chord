@@ -29,6 +29,8 @@ test('conversation activity follows its newest message despite an older room sna
  p.timelines.set('!room',[{id:'$new',timestamp:'2026-11-10T01:51:07Z',text:'New message',senderName:'Sam'}]);
  const result=await p.request('/v1/chats');
  assert.equal(result.items[0].lastActivity,'2026-11-10T01:51:07.000Z');
+ assert.equal(result.items[0].preview.id,'$new');
+ assert.equal(result.items[0].preview.timestamp,'2026-11-10T01:51:07Z');
  assert.equal(result.items[0].preview.text,'New message');
  assert.equal(result.items[0].preview.senderName,'Sam');
 });
@@ -41,6 +43,7 @@ test('thread replies stay out of the sidebar preview and do not sort the channel
   {id:'$reply',timestamp:'2026-11-10T03:00:00.000Z',text:'Inside the thread',senderName:'Pat',senderID:'@pat',threadRootID:'$main',isSender:false,isMention:true,linkedMessageID:'$main'},
  ]);
  const result=await p.request('/v1/chats');
+ assert.equal(result.items[0].preview.id,'$main');
  assert.equal(result.items[0].preview.text,'Channel note');
  assert.equal(result.items[0].preview.senderName,'Ada');
  assert.equal(result.items[0].lastActivity,'2026-11-10T01:00:00.000Z');

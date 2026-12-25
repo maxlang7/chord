@@ -52,9 +52,19 @@ export async function listMail(id,{query='in:inbox',cursor,limit=30,includeThrea
 export async function readMail(id,threadId){await verify(id);const thread=await request(id,'/threads/'+encodeURIComponent(threadId)+'?format=full');return {items:(thread.messages||[]).map(m=>({...preview(m),text:content(m.payload),messageIdHeader:header(m,'message-id'),references:header(m,'references'),attachments:attachments(m.payload),isSender:header(m,'from').toLowerCase().includes(account(id).email.toLowerCase())})),hasMore:false,oldestCursor:null}}
 export async function modifyMail(id,threadId,{read,archived}){await verify(id);const add=[],remove=[];if(read===true)remove.push('UNREAD');if(read===false)add.push('UNREAD');if(archived===true)remove.push('INBOX');if(archived===false)add.push('INBOX');return request(id,'/threads/'+encodeURIComponent(threadId)+'/modify','POST',{addLabelIds:add,removeLabelIds:remove})}
 export async function mailAttachment(id,messageId,attachmentId){await verify(id);return request(id,'/messages/'+encodeURIComponent(messageId)+'/attachments/'+encodeURIComponent(attachmentId))}
-export async function sendMail(id,{to,subject,text,threadId,replyToMessageId,references,confirmSend}){
- await verify(id);if(confirmSend!==true)throw Object.assign(new Error('Sending email requires an explicit confirmation.'),{status:400});
- if(!text?.trim())throw new Error('Email text is empty');for(const value of [to,subject,replyToMessageId,references])if(value&&/[\r\n]/.test(value))throw new Error('Email headers cannot contain line breaks');if(!to||!to.includes('@'))throw new Error('A recipient is required');
+export function validateMailSend({to,subject,text,replyToMessageId,references,confirmSend}){
+ const invalid=message=>Object.assign(new Error(message),{status:400});
+ if(confirmSend!==true)throw invalid('Sending email requires an explicit confirmation.');
+ if(typeof text!=='string'||!text.trim())throw invalid('Email text is empty');
+ for(const value of [to,subject,replyToMessageId,references]){
+  if(value!=null&&(typeof value!=='string'||/[\r\n]/.test(value)))throw invalid('Email headers must be single-line text');
+ }
+ if(!to||!to.includes('@'))throw invalid('A recipient is required');
+}
+export async function sendMail(id,body){
+ validateMailSend(body);
+ await verify(id);
+ const {to,subject,text,threadId,replyToMessageId,references}=body;
  const headers=['From: '+account(id).email,'To: '+to,'Subject: =?UTF-8?B?'+Buffer.from(subject||'').toString('base64')+'?=','MIME-Version: 1.0','Content-Type: text/plain; charset=UTF-8','Content-Transfer-Encoding: base64'];if(replyToMessageId)headers.push('In-Reply-To: '+replyToMessageId);if(references)headers.push('References: '+references);
  const raw=Buffer.from(headers.join('\r\n')+'\r\n\r\n'+Buffer.from(text).toString('base64').replace(/.{1,76}/g,'$&\r\n')).toString('base64url');
  return request(id,'/messages/send','POST',{raw,...(threadId?{threadId}:{})});

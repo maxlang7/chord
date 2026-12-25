@@ -46,7 +46,7 @@ function roomListing(c,timeline){
  const previewFromThread=!!(newestThread?.text&&c.preview?.text===newestThread.text);
  const activity=previewFromThread?(channelTime||storedTime):Math.max(storedTime,channelTime);
  const recent=m=>!threadMessage(m)&&!m.isSender&&Date.parse(m.timestamp)>Date.now()-30*86400000;
- const preview=channel?.text&&(previewFromThread||!c.preview?.text||channelTime>=storedTime)?{text:channel.text,senderName:channel.senderName,senderID:channel.senderID,isSender:channel.isSender}:(previewFromThread?{text:''}:c.preview);
+ const preview=channel?.text&&(previewFromThread||!c.preview?.text||channelTime>=storedTime)?channel:(previewFromThread?{text:''}:c.preview);
  return {...c,lastActivity:activity?new Date(activity).toISOString():c.lastActivity,direct:c.type==='single',signals:{mention:!!c.highlightCount||messages.some(m=>recent(m)&&m.isMention),replyToYou:messages.some(m=>recent(m)&&own.has(m.linkedMessageID))},preview};
 }
 
@@ -175,7 +175,7 @@ export class MatrixProvider{
    const locallyRead=old.localReadAt&&readBasis<=old.localReadAt;
    const readHighlightBaseline=old.localReadAt?Math.min(old.readHighlightBaseline??rawHighlights,rawHighlights):0;
    const lastActivity=channelEvent?.origin_server_ts?new Date(Math.max(channelEvent.origin_server_ts,Date.parse(old.lastActivity)||0)).toISOString():(old.lastActivity||new Date(0).toISOString());
-   const preview=channelEvent?.content?.body?{text:channelEvent.content.body,senderID:channelEvent.sender,isSender:channelEvent.sender===this.account.userId}:old.preview;
+   const preview=channelEvent?.content?.body?{id:channelEvent.event_id,timestamp:channelEvent.origin_server_ts?new Date(channelEvent.origin_server_ts).toISOString():undefined,text:channelEvent.content.body,senderName:participants?.items?.find(p=>p.id===channelEvent.sender)?.fullName||channelEvent.sender,senderID:channelEvent.sender,isSender:channelEvent.sender===this.account.userId}:old.preview;
    this.chats.set(roomId,{...old,id:roomId,accountID,network:network||networkFor(accountID||'matrix'),title,description,type,participants,lastActivity,rawHighlightCount:rawHighlights,readHighlightBaseline,highlightCount:locallyRead?0:Math.max(0,rawHighlights-readHighlightBaseline),unreadCount:locallyRead?0:notificationCount,isMarkedUnread:old.localMarkedUnread?true:locallyRead?false:marked??old.isMarkedUnread??false,isArchived:prefs.archived??old.isArchived??false,isMuted:old.isMuted||false,isReadOnly:false,capabilities:{reply:2,reaction:2,edit:2,archive:true,markAsUnread:true},preview});
   }
   if(snapshot.next_batch)this.syncToken=snapshot.next_batch;
@@ -220,7 +220,7 @@ export class MatrixProvider{
   const room=this.chats.get(event.roomId);
   if(event.kind==='message'){
    const message=this.normalizeMessage(event);const timeline=this.timelines.get(event.roomId)||[];const index=timeline.findIndex(m=>m.id===message.id);if(index>=0)timeline[index]=message;else timeline.push(message);timeline.sort((a,b)=>new Date(a.timestamp)-new Date(b.timestamp));this.timelines.set(event.roomId,timeline);
-   if(room&&!threadMessage(message)&&Date.parse(message.timestamp)>=(Date.parse(room.lastActivity)||0)){room.preview={text:message.text,senderName:message.senderName,senderID:message.senderID,isSender:message.isSender};room.lastActivity=message.timestamp;}
+   if(room&&!threadMessage(message)&&Date.parse(message.timestamp)>=(Date.parse(room.lastActivity)||0)){room.preview={id:message.id,timestamp:message.timestamp,text:message.text,senderName:message.senderName,senderID:message.senderID,isSender:message.isSender};room.lastActivity=message.timestamp;}
   }else if(event.kind==='reaction'){
    const key=event.roomId+'|'+event.relatesTo;this.relationVersions.set(key,(this.relationVersions.get(key)||0)+1);const current=this.reactions.get(key)||this.archive?.message('matrix:'+event.roomId,event.relatesTo)?.reactions||[];const filtered=current.filter(r=>r.id!==event.eventId);if(event.added){const record=reactionRecord(event);if(record)filtered.push(record)}this.reactions.set(key,filtered);
   }else if(event.kind==='event'&&event.type==='m.room.redaction'){
@@ -415,5 +415,14 @@ export async function getMatrix({config,dataDir}){
   const provider=new MatrixProvider(client,config.matrixAccount,{dataDir,archive});await provider.start().catch(async e=>{await client.close().catch(()=>{});store.close();archive.close();throw e});provider.store=store;instance=provider;return provider;
  })().catch(e=>{boot=null;throw e});return boot;
 }
-export async function matrixRequest(context,endpoint,method,body){return (await getMatrix(context)).request(endpoint,method,body)}
+export function checkMatrixSendIdentity(account,identity){
+ if(identity&&JSON.stringify([account.homeserver,account.userId])!==identity){
+  throw Object.assign(new Error('The active Matrix account changed. Restart the Chord adapter before rescheduling.'),{status:409});
+ }
+}
+export async function matrixRequest(context,endpoint,method,body,identity){
+ const provider=await getMatrix(context);
+ checkMatrixSendIdentity(provider.account,identity);
+ return provider.request(endpoint,method,body);
+}
 export async function closeMatrix(){const provider=instance||await boot?.catch(()=>null);if(!provider)return;provider.closing=true;await provider.activityRepair;clearTimeout(provider.flushTimer);if(provider.subscription)await provider.subscription.stop();await provider.client.close();clearTimeout(provider.flushTimer);await provider.save();provider.store?.close();provider.archive?.close();instance=null;boot=null;}

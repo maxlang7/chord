@@ -328,6 +328,7 @@ pub struct App {
     pending_reactions: Vec<PendingReaction>,
     outgoing: Vec<Outgoing>,
     pub native_ui: bool,
+    pub background: bool,
     pub images: crate::images::Images,
     pub api: Option<Api>,
     pub demo: bool,
@@ -452,6 +453,7 @@ impl App {
             pending_reactions: Vec::new(),
             outgoing: Vec::new(),
             native_ui: false,
+            background: false,
             images: crate::images::Images::default(),
             api,
             demo,
@@ -536,6 +538,7 @@ impl App {
             app.message_selection = 2
         } else {
             app.refresh(false);
+            app.fetch_contacts();
             app.load_status();
             app.load_connections()
         }
@@ -999,6 +1002,27 @@ impl App {
             self.message_cache.remove(&oldest);
         }
     }
+    fn show_preview_message(&mut self, chat: &Conversation) {
+        let Some(message) = chat.preview_message.as_ref() else {
+            return;
+        };
+        if chat.thread_root_id.is_some()
+            || message.id.is_empty()
+            || self.messages.iter().any(|m| m.id == message.id)
+        {
+            return;
+        }
+        let follow = self.message_selection + 1 >= self.messages.len();
+        let index = self
+            .messages
+            .partition_point(|m| m.timestamp <= message.timestamp);
+        self.messages.insert(index, message.clone());
+        if follow {
+            self.message_selection = self.messages.len() - 1;
+        } else if index <= self.message_selection {
+            self.message_selection += 1;
+        }
+    }
     pub fn open(&mut self, c: Conversation) {
         self.first_unread = None;
         self.opening_unread = c
@@ -1033,7 +1057,7 @@ impl App {
         self.pending_attachment = draft.attachment;
         self.pending_read =
             (c.kind != "archive" && c.thread_root_id.is_none()).then(|| c.id.clone());
-        self.active = Some(c);
+        self.active = Some(c.clone());
         if self.pending_read.is_some() {
             let id = self.pending_read.clone().unwrap();
             self.optimistic_read(&id, true);
@@ -1048,6 +1072,7 @@ impl App {
             self.message_selection = cached.selection;
             self.notice = "Showing saved messages. Updating…".into();
         }
+        self.show_preview_message(&c);
         self.reconcile_outgoing();
         self.overlay_reactions();
         self.scroll = 0;
@@ -1843,13 +1868,15 @@ impl App {
 
     fn refresh_deadlines(&self) -> [Option<Instant>; 4] {
         let browsing = self.native_ui || self.mode == Mode::Browse;
-        let message_delay = if self.active.as_ref().is_some_and(|c| c.kind == "email") {
+        let message_delay = if self.background || self.active.as_ref().is_some_and(|c| c.kind == "email") {
             30
         } else {
             5
         };
         [
-            (!self.demo).then(|| self.last_connection_refresh + Duration::from_secs(30)),
+            (!self.demo).then(|| {
+                self.last_connection_refresh + Duration::from_secs(if self.background { 300 } else { 30 })
+            }),
             (!self.demo && browsing && !self.loading)
                 .then(|| self.last_refresh + Duration::from_secs(30)),
             (!self.demo && browsing && !self.message_loading && self.active.is_some())
@@ -1873,6 +1900,10 @@ impl App {
     }
 
     pub fn poll(&mut self) {
+        self.poll_with(None);
+    }
+
+    pub fn poll_with(&mut self, mut first: Option<Response>) {
         if !self.native_ui
             && matches!(self.mode, Mode::Browse | Mode::Image)
             && self.focus == Focus::Messages
@@ -1880,7 +1911,7 @@ impl App {
             self.load_image();
         }
         for _ in 0..32 {
-            let Ok(event) = self.rx.try_recv() else {
+            let Some(event) = first.take().or_else(|| self.rx.try_recv().ok()) else {
                 break;
             };
             if matches!(&event, Response::Operation(label, _) if label == "send") {
@@ -2017,6 +2048,14 @@ impl App {
                                             }
                                         }
                                     }
+                                    if let Some(chat) = data.items.iter().find(|c| {
+                                        self.active.as_ref().is_some_and(|a| a.id == c.id)
+                                    }) {
+                                        self.show_preview_message(chat);
+                                        if let Some(active) = &mut self.active {
+                                            active.preview_message = chat.preview_message.clone();
+                                        }
+                                    }
                                     let selected = self.selected().map(|c| c.id);
                                     if append {
                                         for c in data.items {
@@ -2123,6 +2162,20 @@ impl App {
                                     m.extend(self.messages.clone());
                                     let mut seen = std::collections::HashSet::new();
                                     m.retain(|m| seen.insert(m.id.clone()));
+                                }
+                                // An inbox update can arrive while the first history request is in flight.
+                                if !older
+                                    && !preserve
+                                    && let Some(preview) = self
+                                        .active
+                                        .as_ref()
+                                        .filter(|c| c.thread_root_id.is_none())
+                                        .and_then(|c| c.preview_message.as_ref())
+                                    && !m.iter().any(|message| message.id == preview.id)
+                                    && m.last()
+                                        .is_none_or(|last| preview.timestamp >= last.timestamp)
+                                {
+                                    m.push(preview.clone());
                                 }
                                 m.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
                                 self.messages = m;
@@ -2795,6 +2848,26 @@ fn base64_encode(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn focus_restores_chat_and_connection_deadlines() {
+        let mut app = App::new(None, true);
+        assert!(app.next_refresh_in().is_none());
+        app.active = Some(app.visible()[0].clone());
+        app.active.as_mut().unwrap().kind = "chat".into();
+        app.demo = false;
+        app.native_ui = true;
+        app.background = true;
+        app.last_message_refresh = Instant::now() - Duration::from_secs(10);
+        app.last_connection_refresh = Instant::now() - Duration::from_secs(40);
+        let [connections, _, messages, _] = app.refresh_deadlines();
+        assert!(connections.unwrap() > Instant::now());
+        assert!(messages.unwrap() > Instant::now());
+        app.background = false;
+        let [connections, _, messages, _] = app.refresh_deadlines();
+        assert!(connections.unwrap() <= Instant::now());
+        assert!(messages.unwrap() <= Instant::now());
+    }
+
+    #[test]
     fn pinned_chats_lead_their_tab_in_dragged_order_and_unpin_back_to_recency() {
         let mut app = App::new(None, true);
         app.source = 0;
@@ -3175,6 +3248,40 @@ mod tests {
         assert!(app.messages.iter().any(
             |message| message.id == token && message.send_status.as_deref() == Some("Sending…")
         ));
+    }
+
+    #[test]
+    fn preview_is_visible_on_open_and_replaced_by_history() {
+        let mut app = App::new(None, false);
+        let chat = Conversation {
+            id: "room".into(),
+            preview_message: Some(Message {
+                id: "$latest".into(),
+                text: "Preview".into(),
+                timestamp: "2026-12-05T12:00:00Z".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        app.open(chat);
+        assert_eq!(app.messages[0].text, "Preview");
+        for items in [
+            json!([{"id":"older"}]),
+            json!([{"id":"$latest","text":"Full message","timestamp":"2026-12-05T12:00:00Z"}]),
+        ] {
+            app.tx
+                .send(Response::Messages(
+                    "room".into(),
+                    app.message_request_seq,
+                    Ok(json!({"items":items})),
+                    false,
+                    true,
+                ))
+                .unwrap();
+            app.poll();
+            assert_eq!(app.messages.len(), 2);
+        }
+        assert_eq!(app.messages[1].text, "Full message");
     }
 
     #[test]
