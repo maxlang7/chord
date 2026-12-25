@@ -1,0 +1,26 @@
+--- a/user.go
++++ b/user.go
+@@ -591,9 +591,10 @@
+ 	// make discordgo use our session instead of the one it creates automatically
+ 	session.HeartbeatSession = *user.HeartbeatSession
+ 
+-	var proxyURL *url.URL
++	// Discord rejects the Chrome-imitating transport with error 40333, so user
++	// sessions use the ordinary Go client, as they did before 0.7.7.
+ 	if user.bridge.Config.Bridge.Proxy != "" {
+-		proxyURL, _ = url.Parse(user.bridge.Config.Bridge.Proxy)
++		proxyURL, _ := url.Parse(user.bridge.Config.Bridge.Proxy)
+ 		tlsConf := &tls.Config{
+ 			InsecureSkipVerify: os.Getenv("DISCORD_SKIP_TLS_VERIFICATION") == "true",
+ 		}
+@@ -608,10 +609,6 @@
+ 			ForceAttemptHTTP2: true,
+ 		}
+ 	}
+-	if session.IsUser {
+-		session.Client.Transport = compileTransport(false, proxyURL)
+-		session.GatewayHTTPClient.Transport = compileTransport(true, proxyURL)
+-	}
+ 	// TODO move to config
+ 	if os.Getenv("DISCORD_DEBUG") == "1" {
+ 		session.LogLevel = discordgo.LogDebug
