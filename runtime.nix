@@ -9,7 +9,7 @@ let
   });
   discord = pkgs.mautrix-discord.overrideAttrs (old: {
     buildInputs = []; tags = [ "nocrypto" ];
-    patches = (old.patches or []) ++ [ ./patches/discord-empty-history.patch ./patches/discord-room-emoji.patch ./patches/discord-composer-emoji.patch ./patches/discord-ordinary-client.patch ];
+    patches = (old.patches or []) ++ [ ./patches/discord-empty-history.patch ./patches/discord-room-emoji.patch ./patches/discord-composer-emoji.patch ./patches/discord-new-chat.patch ./patches/discord-ordinary-client.patch ];
   });
   python = pkgs.python3.withPackages (ps: [ ps.pip ps.pyyaml ]);
 in pkgs.mkShell {

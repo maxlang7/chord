@@ -1,0 +1,221 @@
+--- a/newchat.go
++++ b/newchat.go
+@@ -0,0 +1,207 @@
++package main
++
++import (
++	"encoding/json"
++	"errors"
++	"net/http"
++	"sort"
++	"strings"
++	"time"
++
++	"github.com/bwmarrin/discordgo"
++	"maunium.net/go/mautrix"
++	"maunium.net/go/mautrix/id"
++)
++
++// Discord allows ten people in a group DM, including its creator.
++const maxGroupRecipients = 9
++
++type friendEntry struct {
++	ID       string    `json:"id"`
++	MXID     id.UserID `json:"mxid"`
++	Name     string    `json:"name"`
++	Username string    `json:"username"`
++}
++
++func (user *User) userSession() *discordgo.Session {
++	user.Lock()
++	defer user.Unlock()
++	if user.Session == nil || !user.Session.IsUser {
++		return nil
++	}
++	return user.Session
++}
++
++// friends returns nil until Discord has sent the friends list.
++func (user *User) friends() map[string]string {
++	user.relationshipLock.RLock()
++	defer user.relationshipLock.RUnlock()
++	if !user.relationshipsReady {
++		return nil
++	}
++	friends := make(map[string]string)
++	for userID, relationship := range user.relationships {
++		if relationship.Type == discordgo.RelationshipFriend {
++			friends[userID] = relationship.Nickname
++		}
++	}
++	return friends
++}
++
++func (p *ProvisioningAPI) friendsList(w http.ResponseWriter, r *http.Request) {
++	user := r.Context().Value("user").(*User)
++	session := user.userSession()
++	if session == nil {
++		jsonResponse(w, http.StatusServiceUnavailable, Error{Error: "Discord is disconnected", ErrCode: ErrCodeNotConnected})
++		return
++	}
++	friends := user.friends()
++	if friends == nil {
++		jsonResponse(w, http.StatusServiceUnavailable, Error{Error: "Discord is still connecting. Try again in a moment.", ErrCode: ErrCodeNotConnected})
++		return
++	}
++	// The gateway only sends IDs. Fetch every missing profile in one request.
++	for friendID := range friends {
++		if p.bridge.GetPuppetByID(friendID).Name != "" {
++			continue
++		}
++		var profiles []struct {
++			User *discordgo.User `json:"user"`
++		}
++		body, err := session.RequestWithBucketID("GET", discordgo.EndpointRelationships(), nil, discordgo.EndpointRelationships())
++		if err == nil {
++			err = json.Unmarshal(body, &profiles)
++		}
++		if err != nil {
++			p.log.Warnln("Failed to fetch Discord friend profiles:", err)
++			break
++		}
++		for _, profile := range profiles {
++			if profile.User == nil {
++				continue
++			}
++			if _, isFriend := friends[profile.User.ID]; !isFriend {
++				continue
++			}
++			if puppet := p.bridge.GetPuppetByID(profile.User.ID); puppet.Name == "" {
++				puppet.UpdateInfo(nil, profile.User, nil)
++			}
++		}
++		break
++	}
++	items := make([]friendEntry, 0, len(friends))
++	for friendID, nickname := range friends {
++		puppet := p.bridge.GetPuppetByID(friendID)
++		name := nickname
++		for _, candidate := range []string{puppet.GlobalName, puppet.Name, puppet.Username, friendID} {
++			if name == "" {
++				name = candidate
++			}
++		}
++		items = append(items, friendEntry{ID: friendID, MXID: puppet.MXID, Name: name, Username: puppet.Username})
++	}
++	sort.Slice(items, func(i, j int) bool {
++		return strings.ToLower(items[i].Name) < strings.ToLower(items[j].Name)
++	})
++	jsonResponse(w, http.StatusOK, map[string]any{"items": items})
++}
++
++func discordCreateError(err error) string {
++	var restErr *discordgo.RESTError
++	if errors.As(err, &restErr) {
++		if strings.Contains(string(restErr.ResponseBody), "captcha") {
++			return "Discord asked for a verification. Create this chat in the Discord app and it will appear here."
++		} else if restErr.Message != nil && restErr.Message.Message != "" {
++			return "Discord refused: " + restErr.Message.Message
++		}
++	}
++	return "Discord did not confirm the new chat. Check Discord before trying again."
++}
++
++func (p *ProvisioningAPI) createPrivateChannel(w http.ResponseWriter, r *http.Request) {
++	user := r.Context().Value("user").(*User)
++	session := user.userSession()
++	if session == nil {
++		jsonResponse(w, http.StatusServiceUnavailable, Error{Error: "Discord is disconnected", ErrCode: ErrCodeNotConnected})
++		return
++	}
++	var input struct {
++		Recipients []string `json:"recipients"`
++		Name       string   `json:"name"`
++	}
++	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536)).Decode(&input); err != nil {
++		jsonResponse(w, http.StatusBadRequest, Error{Error: "Invalid request", ErrCode: mautrix.MBadJSON.ErrCode})
++		return
++	}
++	friends := user.friends()
++	if friends == nil {
++		jsonResponse(w, http.StatusServiceUnavailable, Error{Error: "Discord is still connecting. Try again in a moment.", ErrCode: ErrCodeNotConnected})
++		return
++	}
++	seen := map[string]bool{}
++	recipients := make([]string, 0, len(input.Recipients))
++	for _, recipient := range input.Recipients {
++		if _, isFriend := friends[recipient]; !isFriend {
++			jsonResponse(w, http.StatusBadRequest, Error{Error: "Discord chats can only be started with your Discord friends", ErrCode: mautrix.MInvalidParam.ErrCode})
++			return
++		}
++		if !seen[recipient] {
++			seen[recipient] = true
++			recipients = append(recipients, recipient)
++		}
++	}
++	if len(recipients) == 0 || len(recipients) > maxGroupRecipients {
++		jsonResponse(w, http.StatusBadRequest, Error{Error: "Choose between 1 and 9 Discord friends", ErrCode: mautrix.MInvalidParam.ErrCode})
++		return
++	}
++	isGroup := len(recipients) > 1
++	if !isGroup {
++		if portal := user.FindPrivateChatWith(recipients[0]); portal != nil && portal.MXID != "" {
++			portal.ensureUserInvited(user, false)
++			jsonResponse(w, http.StatusOK, map[string]any{"mxid": portal.MXID})
++			return
++		}
++	}
++
++	// Discord makes a new group for every request, so never retry this one.
++	options := []discordgo.RequestOption{discordgo.WithRetryOnRatelimit(false), discordgo.WithRestRetries(0)}
++	createOptions := options
++	if isGroup {
++		createOptions = append(createOptions, discordgo.WithContextProperties("New Group DM"))
++	}
++	endpoint := discordgo.EndpointUserChannels("@me")
++	body, err := session.RequestWithBucketID("POST", endpoint, map[string]any{"recipients": recipients}, endpoint, createOptions...)
++	var channel *discordgo.Channel
++	if err == nil {
++		err = json.Unmarshal(body, &channel)
++	}
++	if err != nil || channel == nil || channel.ID == "" {
++		p.log.Errorln("Failed to create Discord private channel:", err)
++		jsonResponse(w, http.StatusBadGateway, Error{Error: discordCreateError(err), ErrCode: "M_UNKNOWN"})
++		return
++	}
++
++	warning := ""
++	if name := strings.TrimSpace(input.Name); isGroup && name != "" {
++		if _, err = session.ChannelEdit(channel.ID, &discordgo.ChannelEdit{Name: name}, options...); err != nil {
++			p.log.Warnfln("Failed to name new group %s: %v", channel.ID, err)
++			warning = "The group was created, but Discord did not accept its name."
++		} else {
++			channel.Name = name
++		}
++	}
++	// The gateway announces the same channel. Room creation is locked per
++	// portal, so whichever arrives second reuses the first room.
++	portal := user.GetPortalByMeta(channel)
++	if portal.MXID == "" {
++		user.handlePrivateChannel(portal, channel, time.Now(), true, user.IsInSpace(portal.Key.String()))
++	}
++	if portal.MXID == "" {
++		jsonResponse(w, http.StatusInternalServerError, Error{Error: "The chat was created on Discord, but Chord could not add it yet. Do not create it again.", ErrCode: "M_UNKNOWN"})
++		return
++	}
++	if channel.Name != "" {
++		portal.UpdateInfo(user, channel)
++	}
++	jsonResponse(w, http.StatusCreated, map[string]any{"mxid": portal.MXID, "warning": warning})
++}
+--- a/provisioning.go
++++ b/provisioning.go
+@@ -74,6 +74,8 @@
+ 	r.HandleFunc("/v1/room-nicknames", p.roomNicknames).Methods(http.MethodGet)
+ 	r.HandleFunc("/v1/room-reactions", p.roomReactions).Methods(http.MethodPost)
+ 	r.HandleFunc("/v1/room-emoji", p.roomEmoji).Methods(http.MethodGet)
++	r.HandleFunc("/v1/friends", p.friendsList).Methods(http.MethodGet)
++	r.HandleFunc("/v1/private-channels", p.createPrivateChannel).Methods(http.MethodPost)
+ 	r.HandleFunc("/v1/guilds", p.guildsList).Methods(http.MethodGet)
+ 	r.HandleFunc("/v1/guilds/{guildID}", p.guildsBridge).Methods(http.MethodPost)
+ 	r.HandleFunc("/v1/guilds/{guildID}", p.guildsUnbridge).Methods(http.MethodDelete)
