@@ -1906,7 +1906,7 @@ impl Gui {
             ui.painter().rect_stroke(
                 response.rect,
                 12.,
-                egui::Stroke::new(1.0, p.accent),
+                egui::Stroke::new(1.0_f32, p.accent),
                 egui::StrokeKind::Inside,
             );
         }
@@ -2845,7 +2845,10 @@ impl Gui {
             });
         }
         if chat.source == "discord"
-            && let Some(roles) = chat.server_id.as_ref().and_then(|id| self.discord_roles.get(id))
+            && let Some(roles) = chat
+                .server_id
+                .as_ref()
+                .and_then(|id| self.discord_roles.get(id))
         {
             for role in roles {
                 let normalized = role.to_lowercase();
@@ -3353,18 +3356,17 @@ impl Gui {
                         && self.app.edit_message.is_none()
                         && self.app.mode != Mode::Confirm
                         && self.app.pending_attachment.is_none();
-                    if chat.kind == "chat"
+                    let paste_clicked = chat.kind == "chat"
                         && ui
                             .add_enabled(paste_image, egui::Button::new("Paste image").frame(false))
                             .on_hover_text("Paste an image from the clipboard (Alt + V)")
-                            .clicked()
-                    {
-                        self.paste_image();
-                    } else if paste_image
-                        && response.has_focus()
-                        && ui.input_mut(|input| {
-                            input.consume_key(egui::Modifiers::ALT, egui::Key::V)
-                        })
+                            .clicked();
+                    if paste_clicked
+                        || (paste_image
+                            && response.has_focus()
+                            && ui.input_mut(|input| {
+                                input.consume_key(egui::Modifiers::ALT, egui::Key::V)
+                            }))
                     {
                         self.paste_image();
                     }
@@ -5919,7 +5921,8 @@ mod tests {
                     thumbnail: false,
                 }],
             );
-            gui.discord_roles.insert("guild".into(), vec!["Pusher".into()]);
+            gui.discord_roles
+                .insert("guild".into(), vec!["Pusher".into()]);
             gui.discord_emoji.insert(
                 "guild".into(),
                 Some(Ok(vec![DiscordEmoji {
@@ -5989,10 +5992,11 @@ mod tests {
                 }
                 let palette = gui.theme.palette(ctx.theme());
                 let output = run(&mut gui, vec![], false);
-                assert!(output
-                    .shapes
-                    .iter()
-                    .any(|shape| highlighted(&shape.shape, mention, palette)));
+                assert!(output.shapes.iter().any(|shape| highlighted(
+                    &shape.shape,
+                    mention,
+                    palette
+                )));
             }
         }
     }

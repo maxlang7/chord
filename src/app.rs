@@ -112,14 +112,12 @@ impl Editor {
         self.text.replace_range(range, replacement);
     }
 
-    pub(crate) fn resolved_mentions(
-        &self,
-    ) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    pub(crate) fn resolved_mentions(&self) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
         self.mentions.iter().filter_map(|mention| {
             let range = &mention.range;
             let label = self.text.get(range.clone())?;
-            let joined_to_word = self.text[range.end..]
-                .starts_with(|c: char| c.is_alphanumeric() || c == '_');
+            let joined_to_word =
+                self.text[range.end..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
             (label.starts_with('@') && !joined_to_word)
                 .then(|| (range.clone(), mention.user_id.as_str()))
         })
@@ -416,7 +414,10 @@ pub struct ResponseSender {
 }
 
 impl ResponseSender {
-    pub fn send(&self, response: Response) -> Result<(), tokio::sync::mpsc::error::SendError<Response>> {
+    pub fn send(
+        &self,
+        response: Response,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<Response>> {
         self.channel.send(response)?;
         if let Some(ctx) = self.repaint.get() {
             ctx.request_repaint();
@@ -1853,7 +1854,9 @@ impl App {
                 .then(|| self.last_refresh + Duration::from_secs(30)),
             (!self.demo && browsing && !self.message_loading && self.active.is_some())
                 .then(|| self.last_message_refresh + Duration::from_secs(message_delay)),
-            (self.mode == Mode::Login && self.login["type"] == "display_and_wait" && !self.login_busy)
+            (self.mode == Mode::Login
+                && self.login["type"] == "display_and_wait"
+                && !self.login_busy)
                 .then(|| self.last_login_poll + Duration::from_secs(1)),
         ]
     }
