@@ -23,6 +23,11 @@ import {applyLocalRules,rankInbox} from './importance.mjs';
 import {bridgeInfo,startBridgeLogin,submitBridgeLogin,loginState,guilds,enableGuild,discordRoomEmoji,discordRoomNicknames,discordReactionCounts} from './bridge-manager.mjs';
 
 export const root=path.dirname(fileURLToPath(import.meta.url));
+// A backend started before the desktop session may not inherit its bus address.
+// The user bus has a stable runtime socket on systemd systems.
+if (!process.env.DBUS_SESSION_BUS_ADDRESS && !process.env.XDG_RUNTIME_DIR && process.getuid) {
+ process.env.XDG_RUNTIME_DIR=`/run/user/${process.getuid()}`;
+}
 const run=promisify(execFile),port=Number(process.env.PORT||4789),dataDir=process.env.CHORD_DATA_DIR||path.join(root,'private'),file=path.join(dataDir,'config.json');
 process.umask(0o077);await mkdir(dataDir,{recursive:true,mode:0o700});
 let config=await readFile(file,'utf8').then(JSON.parse).catch(()=>({apiKey:randomBytes(32).toString('base64url')}));
