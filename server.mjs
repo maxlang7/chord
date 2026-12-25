@@ -2,7 +2,7 @@ import http from 'node:http';
 import {isStatusConversation} from './status-conversations.mjs';
 import {applyAttention} from './attention.mjs';
 import {cacheSlackProfiles} from './slack-profiles.mjs';
-import {readFile,writeFile,mkdir} from 'node:fs/promises';
+import {readFile,writeFile,mkdir,rename} from 'node:fs/promises';
 import {randomBytes,timingSafeEqual,createHash} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
@@ -15,6 +15,7 @@ import {NewChat} from './new-chat.mjs';
 import {ArchiveService} from './archive-service.mjs';
 import {TimelineSeed} from './timeline-seed.mjs';
 import {Directory} from './directory.mjs';
+import {phoneUnread} from './contacts.mjs';
 import {matrixAction,closeMatrixWorker} from './matrix-transport.mjs';
 import {conversationMatches,searchMessages} from './search.mjs';
 import {connectionStates} from './connections.mjs';
@@ -23,6 +24,7 @@ import {downloadEmoji,downloadDiscordEmoji,downloadSlackEmoji} from './emoji-med
 import {applyLocalRules,rankInbox} from './importance.mjs';
 import {bridgeCall,bridgeInfo,startBridgeLogin,submitBridgeLogin,loginState,guilds,enableGuild,discordRoomEmoji,discordRoomNicknames,discordReactionCounts} from './bridge-manager.mjs';
 
+import {macMessages} from './macos-messages.mjs';
 export const root=path.dirname(fileURLToPath(import.meta.url));
 // A backend started before the desktop session may not inherit its bus address.
 // The user bus has a stable runtime socket on systemd systems.
@@ -51,7 +53,12 @@ function inboxSource(url){
 }
 function inboxMetadata(){return {slackWorkspaces:Object.fromEntries(directory.catalog.slackWorkspaces||[])}}
 function queryKey(url){const q=new URLSearchParams(url.searchParams);q.delete('fresh');q.sort();return q.toString()}
-function blueCached(method,signature='',args=[]){return readCache.get('blue:'+method+':'+JSON.stringify(args),()=>blue(method,signature,args),{maxAge:method==='ListContacts'?3600000:5000})}
+const localMacMessages=process.platform==='darwin'&&process.env.CHORD_MACOS_LOCAL==='1';
+const messagesEnabled=()=>config.messagesEnabled??(process.env.CHORD_MACOS_MESSAGES==='1');
+const messagesPaused=()=>localMacMessages&&!messagesEnabled();
+function blueCached(method,signature='',args=[]){
+ if(messagesPaused())return blue(method,signature,args);
+ return readCache.get('blue:'+method+':'+JSON.stringify(args),()=>blue(method,signature,args),{maxAge:method==='ListContacts'?3600000:5000})}
 async function seedInbox(url){
  const {source,workspace}=inboxSource(url);if(url.searchParams.get('cursor'))return undefined;
  const query=(url.searchParams.get('query')||'').toLowerCase(),unread=url.searchParams.get('unread')==='true',server=url.searchParams.get('server');
@@ -66,7 +73,7 @@ async function seedInbox(url){
  const view=url.searchParams.get('view')||'all',pinned=new Set(url.searchParams.getAll('pin'));
  const marked=view==='focus'?new Set(conversationIDsWithPriority('important')):null;
  const hiddenServers=hiddenDiscordServers(url);
- const candidates=[...known.values()].filter(c=>(c.source!=='discord'||!hiddenServers.has(directory.catalog.rooms.get(c.remoteId)?.serverID))&&(view!=='inbox'||directory.book.preference(c.id).priority!=='unimportant')&&(!marked||marked.has(c.id))&&!isStatusConversation(c,config.matrixAccount?.userId)&&(config.emailEnabled!==false||c.kind!=='email')&&!c.isArchived&&(source==='all'||c.source===source)&&(!workspace||directory.catalog.rooms.get(c.remoteId)?.workspaceID===workspace||c.accountKey==='slack:'+workspace)&&conversationMatches(c.title,query));
+ const candidates=[...known.values()].filter(c=>(!messagesPaused()||c.source!=='iphone')&&(c.source!=='discord'||!hiddenServers.has(directory.catalog.rooms.get(c.remoteId)?.serverID))&&(view!=='inbox'||directory.book.preference(c.id).priority!=='unimportant')&&(!marked||marked.has(c.id))&&!isStatusConversation(c,config.matrixAccount?.userId)&&(config.emailEnabled!==false||c.kind!=='email')&&!c.isArchived&&(source==='all'||c.source===source)&&(!workspace||directory.catalog.rooms.get(c.remoteId)?.workspaceID===workspace||c.accountKey==='slack:'+workspace)&&conversationMatches(c.title,query));
  candidates.sort((a,b)=>(Date.parse(b.timestamp)||0)-(Date.parse(a.timestamp)||0));
  let matrixCount=0;
  let items=candidates.filter(c=>!c.id.startsWith('matrix:')||matrixCount++<200||pinned.has(c.id)).map(c=>directory.enrichConversation(c));
@@ -78,6 +85,7 @@ async function seedInbox(url){
 
 async function cachedMessages(id,url){
  const c=parseConversation(id),key='messages:'+id+':'+queryKey(url);
+ if(c.kind==='blueferry'&&messagesPaused())throw Object.assign(new Error('Messages is turned off'),{status:409});
  if(c.kind==='archive'){
   let before=null;
   if(url.searchParams.has('cursor')){try{before=JSON.parse(Buffer.from(url.searchParams.get('cursor'),'base64url').toString());if(!Number.isSafeInteger(before.at)||!Number.isSafeInteger(before.seq))throw new Error()}catch{throw Object.assign(new Error('Invalid archive cursor'),{status:400})}}
@@ -141,6 +149,8 @@ async function input(req){let raw='';for await(const chunk of req){raw+=chunk;if
 function json(res,value,status=200){res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(value))}
 export async function blue(method,signature='',args=[]){
  if(process.env.CHORD_TEST_TRANSPORT_URL)return method==='GetStatus'?{map:false}:[];
+ // The Accounts toggle (messagesEnabled) wins over the --messages start flag.
+ if(localMacMessages)return macMessages(method,args,{enabled:messagesEnabled()});
  const {stdout}=await run('busctl',['--user','--json=short','call','io.weirdware.BlueFerry','/io/weirdware/BlueFerry','io.weirdware.BlueFerry.Messages1',method,...(signature?[signature,...args.map(String)]:[])],{timeout:30000,maxBuffer:12*1024*1024});
  const data=JSON.parse(stdout).data,value=data?.[0];if(typeof value!=='string')return value;try{return JSON.parse(value)}catch{return value}
 }
@@ -214,7 +224,7 @@ async function inbox(url){
  });
  if(!continuation&&(source==='all'||source==='iphone')&&(!marked||marked.some(id=>id.startsWith('blueferry:'))))load('iphone',async()=>{
   const threads=presentThreads(await blueCached('ListThreads','u',[marked?500:200]));
-  items.push(...threads.filter(t=>conversationMatches(t.name,query)).map(t=>({id:'blueferry:'+t.key,remoteId:t.key,kind:'phone',source:'iphone',title:t.name,preview:t.messages?.at(-1)?.body||'',previewMessage:t.messages?.length?phoneMessage(t,t.messages.at(-1),t.messages.length-1):undefined,unread:!!t.unread,timestamp:t.last_ts,participants:t.recipients||[],canReply:false,canReact:false,canSend:!!t.reply_ready,blue:t})));
+  items.push(...threads.filter(t=>[t.name,...(t.participant_names||[])].some(name=>conversationMatches(name,query))).map(t=>({id:'blueferry:'+t.key,remoteId:t.key,kind:'phone',source:'iphone',title:t.name,preview:t.messages?.at(-1)?.body||'',previewMessage:t.messages?.length?phoneMessage(t,t.messages.at(-1),t.messages.length-1):undefined,previewSenderName:t.is_group&&!t.messages?.at(-1)?.outgoing?t.messages?.at(-1)?.sender||'':'',...(phoneUnread(t,directory.book.preference('blueferry:'+t.key).readAt)?{unread:true,unreadCount:t.unread_count||1}:{unread:false,unreadCount:0}),timestamp:t.last_ts,activity:{lastMessageAt:Date.parse(t.last_ts)||0,lastSentAt:Date.parse(t.last_sent_ts)||0},participants:t.recipients||[],canReply:false,canReact:false,canSend:!!t.reply_ready,blue:t})));
  });
  for(const a of mailAccounts()){
   const key='mail:'+a.id;
@@ -335,7 +345,7 @@ export const server=http.createServer(async(req,res)=>{try{
   return json(res,archive.store.search(url.searchParams.get('query')||'',{limit:url.searchParams.get('limit')||60,offset:url.searchParams.get('offset')||0}));
  }
  if(p==='/api/connections'&&req.method==='GET')return json(res,await connections(url.searchParams.get('refresh')==='true'));
- if(p==='/api/inbox'&&req.method==='GET')return json(res,await readCache.get('inbox:visibility-v4:'+createHash('sha256').update(JSON.stringify(config.discordAttention||null)).digest('hex').slice(0,12)+':'+(config.emailEnabled===false?'email-paused:':'')+queryKey(url),()=>inbox(url),{maxAge:5000,fresh:url.searchParams.get('fresh')==='true',seed:()=>seedInbox(url)}));
+ if(p==='/api/inbox'&&req.method==='GET')return json(res,await readCache.get('inbox:visibility-v4:'+createHash('sha256').update(JSON.stringify(config.discordAttention||null)).digest('hex').slice(0,12)+':'+(config.emailEnabled===false?'email-paused:':'')+(messagesPaused()?'messages-paused:':'')+queryKey(url),()=>inbox(url),{maxAge:5000,fresh:url.searchParams.get('fresh')==='true',seed:()=>seedInbox(url)}));
  if(p==='/api/discord/servers'&&req.method==='GET'){await directory.refresh();const rooms=[...directory.catalog.rooms.values()].filter(r=>r.network==='discord');return json(res,{items:directory.catalog.servers.map(g=>({...g,preferred:!config.discordAttention||(config.discordAttention.visibleServerIDs||[]).includes(g.id),channelCount:rooms.filter(r=>r.serverID===g.id).length})).sort((a,b)=>a.name.localeCompare(b.name)),directMessageCount:rooms.filter(r=>!r.serverID).length})}
  if(p==='/api/new-chat/accounts'&&req.method==='GET')return json(res,await newChat.accounts());
  if(p==='/api/new-chat/people'&&req.method==='GET')return json(res,await newChat.people(url.searchParams.get('account'),url.searchParams.get('query')||'',url.searchParams.get('remote')==='true'));
@@ -348,6 +358,7 @@ export const server=http.createServer(async(req,res)=>{try{
  const photo=p.match(/^\/api\/contacts\/(person_[a-f0-9]+)\/avatar$/);
  if(photo&&req.method==='GET'){await directory.refresh();const contact=directory.book.data.people[photo[1]];if(!contact||contact.redirect)return json(res,{error:'Contact not found'},404);const result=await readCache.get('media:avatar:'+photo[1],()=>avatar(contact,config.matrixAccount),{maxAge:86400000,kind:'media'});return result?json(res,result):json(res,{error:'No profile photo available'},404)}
  const person=p.match(/^\/api\/contacts\/(person_[a-f0-9]+)$/);if(person&&req.method==='GET'){await directory.refresh();const contact=directory.book.data.people[person[1]];if(!contact||contact.redirect)return json(res,{error:'Contact not found'},404);return json(res,{...directory.book.present(contact),conversations:[...directory.conversations.values()].filter(c=>c.contactIDs.includes(contact.id)).sort((a,b)=>Date.parse(b.timestamp)-Date.parse(a.timestamp))})}if(person&&req.method==='POST')return json(res,await directory.book.update(person[1],await input(req)));
+ if(p==='/api/messages'&&req.method==='POST'){if(!localMacMessages)return json(res,{error:'Requires the local macOS backend'},404);const b=await input(req);if(typeof b.enabled!=='boolean')throw Object.assign(new Error('enabled must be true or false'),{status:400});const saved=await readFile(file,'utf8').then(JSON.parse);saved.messagesEnabled=b.enabled;const temporary=file+'.'+randomBytes(8).toString('hex')+'.tmp';await writeFile(temporary,JSON.stringify(saved,null,2),{mode:0o600});await rename(temporary,file);config=saved;connectionCache=null;readCache.invalidate('blue:');return json(res,{enabled:b.enabled})}
  if(p==='/api/preferences/conversation'&&req.method==='POST'){const b=await input(req);parseConversation(b.conversationID);return json(res,await directory.book.setPreference(b.conversationID,b))}
 
  if(p.startsWith('/api/conversations/')){
@@ -386,7 +397,7 @@ export const server=http.createServer(async(req,res)=>{try{
   }
   if(['archive','read','unread'].includes(action)&&req.method==='POST'){
    if(c.kind==='mail')return json(res,await modifyMail(c.account,c.remote,action==='archive'?{archived:b.archived??true}:{read:action==='read'}));
-   if(c.kind==='blueferry'){if(action!=='read')throw new Error('This phone action is unsupported');return json(res,{updated:await blue('MarkThreadRead','s',[c.remote])})}
+   if(c.kind==='blueferry'){if(action!=='read')throw new Error('This phone action is unsupported');await directory.book.markRead(id);return json(res,{updated:await blue('MarkThreadRead','s',[c.remote]),readAt:directory.book.preference(id).readAt})}
    return json(res,await matrix('/v1/chats/'+encodeURIComponent(c.remote)+'/'+action,'POST',b));
   }
   if(c.kind!=='matrix')throw Object.assign(new Error('Native message replies and reactions are unavailable for this connection'),{status:422});
