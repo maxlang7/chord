@@ -11,6 +11,7 @@ import {fileURLToPath} from 'node:url';
 import {mailAccounts,listMail,readMail,modifyMail,sendMail,validateMailSend,mailAttachment,checkMail,setMailEnabled} from './mail-provider.mjs';
 import {ReadCache} from './read-cache.mjs';
 import {ScheduledSend} from './scheduled-send.mjs';
+import {NewChat} from './new-chat.mjs';
 import {ArchiveService} from './archive-service.mjs';
 import {TimelineSeed} from './timeline-seed.mjs';
 import {Directory} from './directory.mjs';
@@ -20,7 +21,7 @@ import {connectionStates} from './connections.mjs';
 import {avatarService} from './avatars.mjs';
 import {downloadEmoji,downloadDiscordEmoji,downloadSlackEmoji} from './emoji-media.mjs';
 import {applyLocalRules,rankInbox} from './importance.mjs';
-import {bridgeInfo,startBridgeLogin,submitBridgeLogin,loginState,guilds,enableGuild,discordRoomEmoji,discordRoomNicknames,discordReactionCounts} from './bridge-manager.mjs';
+import {bridgeCall,bridgeInfo,startBridgeLogin,submitBridgeLogin,loginState,guilds,enableGuild,discordRoomEmoji,discordRoomNicknames,discordReactionCounts} from './bridge-manager.mjs';
 
 export const root=path.dirname(fileURLToPath(import.meta.url));
 // A backend started before the desktop session may not inherit its bus address.
@@ -150,6 +151,28 @@ export async function matrix(endpoint,method='GET',body,identity){
  return matrixAction({config,dataDir},'request',endpoint,method,body,identity);
 }
 function phoneMessage(t,m,i){return {...m,id:m.handle||String(i),text:m.body,timestamp:m.timestamp,isSender:m.outgoing,senderID:m.address,senderName:m.sender||m.address||t.name,reactions:[],attachments:[]}}
+function matrixRow(c){
+ return {...c,id:'matrix:'+c.id,remoteId:c.id,kind:'chat',source:c.accountID,title:c.title,preview:c.preview?.text||c.network||'',previewMessage:c.preview?.id&&c.preview.timestamp?c.preview:undefined,previewSenderName:c.preview?.senderName||'',previewSenderID:c.preview?.senderID,previewIsSender:c.preview?.isSender===true,unread:!!(c.unreadCount||c.isMarkedUnread),timestamp:c.lastActivity,participants:(Array.isArray(c.participants)?c.participants:(c.participants?.items||[])).map(p=>typeof p==='string'?p:p.id).filter(Boolean),canReply:!c.isReadOnly,canReact:!c.isReadOnly,canSend:!c.isReadOnly};
+}
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+// A new room arrives as an invitation from the bridge. Join it now and wait for
+// the engine to list it, so the first message can be sent straight away.
+async function openRoom(roomID,{network,title}){
+ const {homeserver,accessToken}=config.matrixAccount;
+ let row;
+ for(let attempt=0;attempt<10&&!row;attempt++){
+  if(attempt)await pause(500);
+  const joined=await fetch(new URL('/_matrix/client/v3/join/'+encodeURIComponent(roomID),homeserver),{method:'POST',headers:{Authorization:'Bearer '+accessToken,'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(10000)}).catch(()=>null);
+  if(!joined?.ok)continue;
+  await matrixAction({config,dataDir},'refresh').catch(()=>{});
+  const page=await matrix('/v1/chats?'+new URLSearchParams({limit:'1',onlyRoom:roomID})).catch(()=>null);
+  row=page?.items?.[0];
+ }
+ await directory.refresh(true);
+ const chat=matrixRow(row||{id:roomID,accountID:network,title});
+ return directory.enrichConversation({...chat,title:!chat.title||chat.title===roomID?title:chat.title});
+}
+const newChat=new NewChat({config:()=>config,call:(...args)=>bridgeCall(config,...args),directory,openRoom});
 async function inbox(url){
  await directory.refresh();
  const params=url.searchParams,view=params.get('view')||'all';
@@ -186,7 +209,7 @@ async function inbox(url){
   for(const id of hidden)if(id.startsWith('matrix:'))q.append('excludeRoom',id.slice(7));
   if(!continuation)for(const id of pinSet)if(id.startsWith('matrix:'))q.append('includeRoom',id.slice(7));
   const d=await matrix('/v1/chats'+(query?'/search':'')+'?'+q);
-  items.push(...(d.items||[]).filter(c=>!c.accountID?.includes('blueferry')).map(c=>({...c,id:'matrix:'+c.id,remoteId:c.id,kind:'chat',source:c.accountID,title:c.title,preview:c.preview?.text||c.network||'',previewMessage:c.preview?.id&&c.preview.timestamp?c.preview:undefined,previewSenderName:c.preview?.senderName||'',previewSenderID:c.preview?.senderID,previewIsSender:c.preview?.isSender===true,unread:!!(c.unreadCount||c.isMarkedUnread),timestamp:c.lastActivity,participants:(Array.isArray(c.participants)?c.participants:(c.participants?.items||[])).map(p=>typeof p==='string'?p:p.id).filter(Boolean),canReply:!c.isReadOnly,canReact:!c.isReadOnly,canSend:!c.isReadOnly})));
+  items.push(...(d.items||[]).filter(c=>!c.accountID?.includes('blueferry')).map(matrixRow));
   if(d.hasMore&&d.oldestCursor)cursors.matrix=d.oldestCursor;
  });
  if(!continuation&&(source==='all'||source==='iphone')&&(!marked||marked.some(id=>id.startsWith('blueferry:'))))load('iphone',async()=>{
@@ -314,6 +337,9 @@ export const server=http.createServer(async(req,res)=>{try{
  if(p==='/api/connections'&&req.method==='GET')return json(res,await connections(url.searchParams.get('refresh')==='true'));
  if(p==='/api/inbox'&&req.method==='GET')return json(res,await readCache.get('inbox:visibility-v4:'+createHash('sha256').update(JSON.stringify(config.discordAttention||null)).digest('hex').slice(0,12)+':'+(config.emailEnabled===false?'email-paused:':'')+queryKey(url),()=>inbox(url),{maxAge:5000,fresh:url.searchParams.get('fresh')==='true',seed:()=>seedInbox(url)}));
  if(p==='/api/discord/servers'&&req.method==='GET'){await directory.refresh();const rooms=[...directory.catalog.rooms.values()].filter(r=>r.network==='discord');return json(res,{items:directory.catalog.servers.map(g=>({...g,preferred:!config.discordAttention||(config.discordAttention.visibleServerIDs||[]).includes(g.id),channelCount:rooms.filter(r=>r.serverID===g.id).length})).sort((a,b)=>a.name.localeCompare(b.name)),directMessageCount:rooms.filter(r=>!r.serverID).length})}
+ if(p==='/api/new-chat/accounts'&&req.method==='GET')return json(res,await newChat.accounts());
+ if(p==='/api/new-chat/people'&&req.method==='GET')return json(res,await newChat.people(url.searchParams.get('account'),url.searchParams.get('query')||'',url.searchParams.get('remote')==='true'));
+ if(p==='/api/new-chat'&&req.method==='POST')return json(res,await newChat.create(await input(req)),201);
  if(p==='/api/contacts'&&req.method==='GET'){await directory.refresh();await directory.phoneRefresh;return json(res,{items:directory.book.list(url.searchParams.get('query')||''),errors:directory.catalog.errors})}
  if(p==='/api/slack/cache-profiles'&&req.method==='POST'){const b=await input(req);return json(res,await cacheSlackProfiles(b.workspace,{dataDir,directory,cache:readCache,photos:b.photos!==false}))}
  if(p==='/api/contacts/refresh'&&req.method==='POST'){await directory.refresh(true);return json(res,{count:directory.book.list().length,errors:directory.catalog.errors})}

@@ -152,6 +152,54 @@
         }
       }
     },
+    "/api/new-chat/accounts": {
+      "get": {
+        "summary": "Accounts that can start Discord, Slack, or WhatsApp chats",
+        "responses": {
+          "200": {
+            "description": "JSON result"
+          },
+          "401": {
+            "description": "Missing or invalid bearer key"
+          },
+          "500": {
+            "description": "Provider or runtime error"
+          }
+        }
+      }
+    },
+    "/api/new-chat/people": {
+      "get": {
+        "summary": "People on one account. Uses account and query; remote=true also searches the Slack workspace",
+        "responses": {
+          "200": {
+            "description": "JSON result"
+          },
+          "401": {
+            "description": "Missing or invalid bearer key"
+          },
+          "500": {
+            "description": "Provider or runtime error"
+          }
+        }
+      }
+    },
+    "/api/new-chat": {
+      "post": {
+        "summary": "Create a direct or group chat from account, people, and an optional name. Contacts real people",
+        "responses": {
+          "201": {
+            "description": "JSON result"
+          },
+          "401": {
+            "description": "Missing or invalid bearer key"
+          },
+          "500": {
+            "description": "Provider or runtime error"
+          }
+        }
+      }
+    },
     "/api/contacts": {
       "get": {
         "summary": "Search contacts using query",

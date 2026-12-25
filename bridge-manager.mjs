@@ -40,3 +40,4 @@ export async function discordReactionCounts(config,roomID,messages){
  return call(config,'discord','/v1/room-reactions?'+new URLSearchParams({room_id:roomID}),'POST',{messages},12000);
 }
 export async function enableGuild(config,id){if(!/^\d+$/.test(id))throw new Error('Invalid guild ID');return call(config,'discord','/v1/guilds/'+id,'POST',{auto_create_channels:true})}
+export {call as bridgeCall};
