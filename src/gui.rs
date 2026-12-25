@@ -2,9 +2,9 @@ mod emoji;
 mod icons;
 pub(crate) mod links;
 mod media;
-mod video;
 mod message_copy;
 mod theme;
+mod video;
 
 use crate::{
     api::Api,
@@ -657,7 +657,13 @@ impl Gui {
                     self.search_seq += 1;
                     self.search_results = Value::Null;
                     self.search_busy = !self.search.trim().is_empty();
-                    self.search_due = Some(now + if self.search.trim().is_empty() { 0.0 } else { 0.2 });
+                    self.search_due = Some(
+                        now + if self.search.trim().is_empty() {
+                            0.0
+                        } else {
+                            0.2
+                        },
+                    );
                 }
                 if self.search_due.is_some_and(|due| now >= due) {
                     self.search_due = None;
@@ -668,16 +674,25 @@ impl Gui {
                     }
                     self.run_search(ctx);
                 } else if let Some(due) = self.search_due {
-                    ctx.request_repaint_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                        (due - now).max(0.0),
+                    ));
                 }
                 let searching = !self.search.trim().is_empty();
-                let hits: Vec<_> = self.search_results["items"].as_array().into_iter().flatten()
+                let hits: Vec<_> = self.search_results["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
                     .filter_map(|hit| {
-                        let chat = serde_json::from_value::<Conversation>(hit["conversation"].clone()).ok()?;
+                        let chat =
+                            serde_json::from_value::<Conversation>(hit["conversation"].clone())
+                                .ok()?;
                         (self.app.account_visible(&chat)
-                            && (self.app.source == 0 || chat.source == crate::model::SOURCES[self.app.source].0))
+                            && (self.app.source == 0
+                                || chat.source == crate::model::SOURCES[self.app.source].0))
                             .then_some((hit.clone(), chat))
-                    }).collect();
+                    })
+                    .collect();
                 ui.add_space(10.);
                 ui.separator();
                 let chats: Vec<Conversation> = if self.app.search == self.search {
@@ -724,9 +739,10 @@ impl Gui {
                                     .input(|i| i.pointer.latest_pos())
                                     .map(|pos| (chat.id.clone(), pos, response.drag_stopped()));
                             }
-                            let pointer_on_row = response.interact_pointer_pos().is_some_and(|pos| {
-                                ui.ctx().layer_id_at(pos) == Some(response.layer_id)
-                            });
+                            let pointer_on_row =
+                                response.interact_pointer_pos().is_some_and(|pos| {
+                                    ui.ctx().layer_id_at(pos) == Some(response.layer_id)
+                                });
                             if response.clicked() && pointer_on_row {
                                 self.app.selection = chat_index;
                                 self.choose_chat(chat.clone());
@@ -737,10 +753,17 @@ impl Gui {
                             divider = Some(ui.separator().rect.center().y);
                         }
                         if let Some((id, pos, dropped)) = drag {
-                            self.drag_chat(ui, &chats, &rows, divider, pinned, &id, pos, dropped, p);
+                            self.drag_chat(
+                                ui, &chats, &rows, divider, pinned, &id, pos, dropped, p,
+                            );
                         }
                         if self.app.has_more_inbox()
-                            && ui.add_enabled(!self.app.loading, egui::Button::new("Load more conversations")).clicked()
+                            && ui
+                                .add_enabled(
+                                    !self.app.loading,
+                                    egui::Button::new("Load more conversations"),
+                                )
+                                .clicked()
                         {
                             self.app.refresh(true);
                         }
@@ -748,31 +771,73 @@ impl Gui {
                             if self.app.loading || self.app.search != self.search {
                                 ui.spinner();
                             } else if chats.is_empty() {
-                                ui.label(RichText::new("No matching chats.").small().color(p.muted));
+                                ui.label(
+                                    RichText::new("No matching chats.").small().color(p.muted),
+                                );
                             }
                             ui.add_space(10.);
                             ui.separator();
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Messages").small().color(p.muted));
-                                if self.search_busy { ui.spinner(); }
+                                if self.search_busy {
+                                    ui.spinner();
+                                }
                             });
                             if hits.is_empty() && !self.search_busy {
-                                ui.label(RichText::new("No matching messages.").small().color(p.muted));
+                                ui.label(
+                                    RichText::new("No matching messages.")
+                                        .small()
+                                        .color(p.muted),
+                                );
                             }
                             for (hit, chat) in hits {
                                 let text = hit["message"]["text"].as_str().unwrap_or("");
-                                let saved = if hit["archived"] == true { " · archive" } else { " · saved locally" };
-                                let label = format!("{} · {}{}\n{}", chat.title, source_label(&chat.source), saved, one_line(text).chars().take(130).collect::<String>());
-                                if ui.add_sized([ui.available_width(), 72.], egui::Button::new(label).wrap()).clicked() {
+                                let saved = if hit["archived"] == true {
+                                    " · archive"
+                                } else {
+                                    " · saved locally"
+                                };
+                                let label = format!(
+                                    "{} · {}{}\n{}",
+                                    chat.title,
+                                    source_label(&chat.source),
+                                    saved,
+                                    one_line(text).chars().take(130).collect::<String>()
+                                );
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 72.],
+                                        egui::Button::new(label).wrap(),
+                                    )
+                                    .clicked()
+                                {
                                     self.choose_chat(chat);
-                                    self.scroll_to = hit["message"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                                    self.scroll_to = hit["message"]["id"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned);
                                 }
                             }
-                            if self.search_results["hasMore"] == true && !self.search_busy && ui.button("More results").clicked() {
+                            if self.search_results["hasMore"] == true
+                                && !self.search_busy
+                                && ui.button("More results").clicked()
+                            {
                                 self.search_page(ctx, true);
                             }
-                            for error in self.search_results["errors"].as_array().into_iter().flatten() {
-                                ui.label(RichText::new(format!("{}: {}", error["source"].as_str().unwrap_or("Account"), error["error"].as_str().unwrap_or("Unavailable"))).small().color(p.muted));
+                            for error in self.search_results["errors"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                            {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}: {}",
+                                        error["source"].as_str().unwrap_or("Account"),
+                                        error["error"].as_str().unwrap_or("Unavailable")
+                                    ))
+                                    .small()
+                                    .color(p.muted),
+                                );
                             }
                         }
                     });
@@ -1812,7 +1877,9 @@ impl Gui {
                                         }
                                     } else {
                                         if video::is_video(a)
-                                            && ui.button(format!("▶ Play {}", target.name())).clicked()
+                                            && ui
+                                                .button(format!("▶ Play {}", target.name()))
+                                                .clicked()
                                         {
                                             self.video = Some(video::Player::open(
                                                 target.clone(),
@@ -4232,7 +4299,10 @@ impl eframe::App for Gui {
         self.app.poll();
         self.observe_reaction_usage();
         self.handle_escape(ctx);
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+        if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
+                || i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)
+        }) {
             self.search_focus = true;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R)) {
@@ -5021,15 +5091,28 @@ mod tests {
         gui.app.conversations = vec![chat.clone()];
         gui.search = "target".into();
         gui.app.search = gui.search.clone();
-        gui.search_results = json!({"items":[{"conversation":chat,"message":{"text":"matching body"}}]});
-        let output = ctx.run(egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 700.))),
-            ..Default::default()
-        }, |ctx| gui.inbox(ctx, gui.theme.palette(ctx.theme())));
-        let position = |label: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos.y),
-            _ => None,
-        }).unwrap_or_else(|| panic!("missing {label}"));
+        gui.search_results =
+            json!({"items":[{"conversation":chat,"message":{"text":"matching body"}}]});
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000., 700.),
+                )),
+                ..Default::default()
+            },
+            |ctx| gui.inbox(ctx, gui.theme.palette(ctx.theme())),
+        );
+        let position = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos.y),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
         assert!(position("Chats") < position("Messages"));
         assert_eq!(gui.app.visible()[0].title, "Search target");
     }

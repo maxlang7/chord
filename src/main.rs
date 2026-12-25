@@ -10,7 +10,6 @@ mod weblogin;
 
 use anyhow::Result;
 use clap::Parser;
-use futures_util::StreamExt;
 use crossterm::{
     event::{
         self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
@@ -18,6 +17,7 @@ use crossterm::{
     },
     execute,
 };
+use futures_util::StreamExt;
 use std::{io::Write, path::PathBuf, time::Duration};
 
 #[derive(Parser)]

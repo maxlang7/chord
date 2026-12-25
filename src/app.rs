@@ -1868,14 +1868,16 @@ impl App {
 
     fn refresh_deadlines(&self) -> [Option<Instant>; 4] {
         let browsing = self.native_ui || self.mode == Mode::Browse;
-        let message_delay = if self.background || self.active.as_ref().is_some_and(|c| c.kind == "email") {
-            30
-        } else {
-            5
-        };
+        let message_delay =
+            if self.background || self.active.as_ref().is_some_and(|c| c.kind == "email") {
+                30
+            } else {
+                5
+            };
         [
             (!self.demo).then(|| {
-                self.last_connection_refresh + Duration::from_secs(if self.background { 300 } else { 30 })
+                self.last_connection_refresh
+                    + Duration::from_secs(if self.background { 300 } else { 30 })
             }),
             (!self.demo && browsing && !self.loading)
                 .then(|| self.last_refresh + Duration::from_secs(30)),
